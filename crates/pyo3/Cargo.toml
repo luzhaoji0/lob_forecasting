@@ -1,0 +1,27 @@
+[package]
+name = "lob-forecasting-pyo3"
+description = "Python bindings for the LOB forecasting Rust crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "lob_forecasting_pyo3"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Enabled by maturin for the Python extension build, which must not link
+# against libpython.
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+lob-forecasting-core = { workspace = true }
+pyo3 = { workspace = true }

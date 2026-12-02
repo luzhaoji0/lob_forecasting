@@ -1,0 +1,91 @@
+[project]
+name = "lob-forecasting"
+version = "0.1.0"
+description = "Model training and research for limit order book forecasting"
+license = "MIT"
+authors = [
+    { name = "卢昭霁", email = "356725266+luzhaoji0@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+    "torch>=2.15.0",
+]
+
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+manifest-path = "../crates/pyo3/Cargo.toml"
+module-name = "lob_forecasting._lib"
+python-source = "."
+features = ["extension-module"]
+include = ["**/*.pyi", "**/py.typed"]
+
+[tool.uv]
+# Rebuild the native extension on `uv sync` and `uv run` when Rust sources change
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "../Cargo.toml" },
+    { file = "../Cargo.lock" },
+    { file = "../crates/**/Cargo.toml" },
+    { file = "../crates/**/*.rs" },
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "ANN",  # type annotations on every signature
+    "B",    # bugbear
+    "C4",   # comprehensions
+    "D",    # Google-style docstrings, required on public functions and classes
+    "E",
+    "F",
+    "I",    # import sorting
+    "N",    # naming
+    "NPY",
+    "PERF",
+    "PT",   # pytest style
+    "PTH",  # pathlib over os.path
+    "RET",
+    "RUF",
+    "SIM",
+    "T20",  # no stray print()
+    "TID",
+    "UP",
+    "W",
+]
+ignore = [
+    "D100", "D104",  # module and package docstrings are optional
+    "D105", "D107",  # magic methods and __init__ are covered by the class docstring
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["D", "T20"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+known-first-party = ["lob_forecasting"]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --new-first --failed-first"
+filterwarnings = ["error::EncodingWarning"]
+
+[dependency-groups]
+dev = [
+    "maturin>=1.16.0",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "ty>=1.0.0",
+]

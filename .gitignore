@@ -1,0 +1,30 @@
+# Rust
+/target
+
+# Python
+__pycache__/
+*.py[oc]
+*.egg-info
+build/
+dist/
+wheels/
+.venv
+.pytest_cache/
+.ruff_cache/
+
+# Native extension built into the package by maturin
+python/lob_forecasting/*.so
+python/lob_forecasting/*.pyd
+
+# Secrets
+.env
+
+# Data and model artifacts
+data/
+checkpoints/
+!checkpoints/released/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store

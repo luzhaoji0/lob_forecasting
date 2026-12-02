@@ -1,0 +1,75 @@
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+      - id: check-case-conflict
+      - id: check-merge-conflict
+      - id: check-symlinks
+      - id: check-toml
+      - id: check-yaml
+      - id: check-json
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: trailing-whitespace
+
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.53.0
+    hooks:
+      - id: typos
+
+  - repo: https://github.com/gitleaks/gitleaks
+    # Pinned by hand: autoupdate selects the lower v8.30.0 tag
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        files: \.rs$
+        pass_filenames: false
+
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: make clippy
+        language: system
+        files: (\.rs|Cargo\.toml|Cargo\.lock|clippy\.toml)$
+        pass_filenames: false
+
+      - id: ruff-format
+        name: ruff format
+        entry: bash -c 'cd python && VIRTUAL_ENV= uv run --no-sync ruff format --check .'
+        language: system
+        files: ^python/.*\.pyi?$
+        pass_filenames: false
+
+      - id: ruff
+        name: ruff check
+        entry: make ruff
+        language: system
+        files: ^python/(.*\.pyi?|pyproject\.toml)$
+        pass_filenames: false
+
+      - id: ty
+        name: ty check
+        entry: make ty
+        language: system
+        files: ^python/(.*\.pyi?|pyproject\.toml)$
+        pass_filenames: false
+
+      - id: uv-lock
+        name: uv lock is current
+        entry: bash -c 'cd python && VIRTUAL_ENV= uv lock --check'
+        language: system
+        files: ^python/(pyproject\.toml|uv\.lock)$
+        pass_filenames: false

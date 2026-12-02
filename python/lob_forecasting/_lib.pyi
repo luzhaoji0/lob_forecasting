@@ -1,0 +1,3 @@
+"""Type stubs for the native extension built from ``crates/pyo3``."""
+
+def rust_version() -> str: ...

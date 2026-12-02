@@ -1,0 +1,10 @@
+title = "lob_forecasting"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "oxarchive-api-key"
+description = "0xArchive API key"
+regex = '''0xa_[A-Za-z0-9_-]{16,}'''
+keywords = ["0xa_"]
