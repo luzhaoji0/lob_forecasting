@@ -424,16 +424,22 @@ fn opt_decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
+
+    pub(crate) fn rows<R: DeserializeOwned>(fixture: &str) -> Vec<R> {
+        let body: Value = serde_json::from_str(fixture).unwrap();
+        serde_json::from_value(body["data"].clone()).unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use rstest::rstest;
     use serde_json::{Value, json};
 
-    use super::*;
-
-    fn rows<R: DeserializeOwned>(fixture: &str) -> Vec<R> {
-        let body: Value = serde_json::from_str(fixture).unwrap();
-        serde_json::from_value(body["data"].clone()).unwrap()
-    }
+    use super::{testing::rows, *};
 
     #[rstest]
     fn test_l4_diff_decodes_new_and_remove() {

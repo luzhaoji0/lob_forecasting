@@ -1,6 +1,6 @@
 [package]
 name = "lob-forecasting-oxarchive"
-description = "0xArchive REST client for Hyperliquid market data"
+description = "0xArchive REST client and Parquet store for Hyperliquid market data"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,11 +13,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 chrono = { workspace = true }
+parquet = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 ureq = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }
+tempfile = { workspace = true }

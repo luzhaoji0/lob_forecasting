@@ -1,5 +1,12 @@
 //! Error type shared by the crate.
 
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+use parquet::errors::ParquetError;
+
 /// Failure of the underlying HTTP transport before any response was read.
 pub type TransportError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -68,4 +75,60 @@ pub enum Error {
         /// Request identifier to quote to vendor support.
         request_id: String,
     },
+
+    /// A venue symbol cannot name a directory.
+    #[error("symbol {0:?} is empty or has a character other than an ASCII letter or digit")]
+    InvalidSymbol(String),
+
+    /// A Unix millisecond timestamp is outside the range of representable dates.
+    #[error("timestamp {0} ms is outside the supported range")]
+    InvalidTime(i64),
+
+    /// A file could not be read, written or moved.
+    #[error("{}: {source}", .path.display())]
+    Io {
+        /// File or directory the operation failed on.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// Records could not be encoded as Parquet.
+    #[error("cannot write Parquet file {}: {source}", .path.display())]
+    Parquet {
+        /// File being written.
+        path: PathBuf,
+        /// Underlying encoder error.
+        #[source]
+        source: ParquetError,
+    },
+
+    /// A manifest line is not a valid entry.
+    #[error("{}:{line}: invalid manifest entry: {source}", .path.display())]
+    Manifest {
+        /// Manifest file.
+        path: PathBuf,
+        /// One-based line number.
+        line: usize,
+        /// Underlying JSON error.
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+impl Error {
+    pub(crate) fn io(path: &Path) -> impl FnOnce(io::Error) -> Self {
+        move |source| Self::Io {
+            path: path.to_owned(),
+            source,
+        }
+    }
+
+    pub(crate) fn parquet(path: &Path) -> impl FnOnce(ParquetError) -> Self {
+        move |source| Self::Parquet {
+            path: path.to_owned(),
+            source,
+        }
+    }
 }

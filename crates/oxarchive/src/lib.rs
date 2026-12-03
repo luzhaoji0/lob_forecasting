@@ -1,4 +1,4 @@
-//! 0xArchive REST client for Hyperliquid perpetual market data.
+//! 0xArchive REST client and Parquet store for Hyperliquid perpetual market data.
 
 #![deny(unsafe_code)]
 #![deny(missing_debug_implementations)]
@@ -6,10 +6,18 @@
 pub mod client;
 pub mod credential;
 pub mod error;
+pub mod layout;
+pub mod manifest;
 pub mod models;
+pub mod table;
+pub mod writer;
 
 pub use crate::{
     client::{Client, CreditStatus, Page, PageQuery, RetryPolicy, TimeWindow},
     credential::Credential,
     error::Error,
+    layout::{Dataset, Instrument, Partition},
+    manifest::{Entry, Manifest, SourceRequest},
+    table::Table,
+    writer::{FileSummary, TableWriter},
 };
