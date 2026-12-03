@@ -1,0 +1,40 @@
+{
+  "success": true,
+  "data": [
+    {
+      "coin": "BTC",
+      "symbol": "BTC",
+      "timestamp": "2026-11-10T15:00:06.374Z",
+      "open_interest": "42866.98028",
+      "mark_price": "74384",
+      "oracle_price": "74397",
+      "day_ntl_volume": "2636563563.1391406",
+      "prev_day_price": "74888",
+      "mid_price": "74386.5",
+      "impact_bid_price": "74386",
+      "impact_ask_price": "74389.9",
+      "open_interest_one_side_usd": "1594308730.573760"
+    },
+    {
+      "coin": "BTC",
+      "symbol": "BTC",
+      "timestamp": "2026-11-10T15:01:05.684Z",
+      "open_interest": "42879.7296599999",
+      "mark_price": "74615",
+      "oracle_price": "74625",
+      "day_ntl_volume": "2656337757.7024226",
+      "prev_day_price": "74888",
+      "mid_price": "74614.5",
+      "impact_bid_price": "74614",
+      "impact_ask_price": "74615",
+      "open_interest_one_side_usd": "1599735514.29044626925"
+    }
+  ],
+  "meta": {
+    "count": 2,
+    "request_id": "bea56585-25dd-425f-bf97-7722e37ce6ff",
+    "has_more": false,
+    "symbol": "BTC",
+    "venue": "hyperliquid"
+  }
+}

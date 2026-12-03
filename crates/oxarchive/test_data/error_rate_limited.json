@@ -1,0 +1,8 @@
+{
+  "success": false,
+  "code": 429,
+  "error_code": "rate_limited",
+  "error": "Rate limit exceeded",
+  "request_id": "3f2a9c71-5b0e-4d68-9a4c-7e1d2b6f8a05",
+  "retry_after": 2
+}

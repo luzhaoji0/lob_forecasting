@@ -1,0 +1,64 @@
+{
+  "success": true,
+  "data": [
+    {
+      "ask_count": 2,
+      "asks": [
+        {
+          "oid": 600705101426,
+          "price": 74612.0,
+          "side": "A",
+          "size": 0.05883,
+          "timestamp": "2026-11-10T15:01:35.666Z",
+          "timestamp_ms": 1794322895666,
+          "user_address": "0x50d59f4c2480e107acf32c0d1e9cbe7579b01480"
+        },
+        {
+          "oid": 600705099524,
+          "price": 74612.0,
+          "side": "A",
+          "size": 0.321,
+          "timestamp": "2026-11-10T15:01:35.536Z",
+          "timestamp_ms": 1794322895536,
+          "user_address": "0x6bd572af5cf71fdde43020f1a1c04bd643e12c07"
+        }
+      ],
+      "bid_count": 2,
+      "bids": [
+        {
+          "oid": 600705100862,
+          "price": 74611.0,
+          "side": "B",
+          "size": 0.00729,
+          "timestamp": "2026-11-10T15:01:35.536Z",
+          "timestamp_ms": 1794322895536,
+          "user_address": "0x08701b66f082cac3ca656217921a60f9d8f87158"
+        },
+        {
+          "oid": 600705049192,
+          "price": 74610.0,
+          "side": "B",
+          "size": 0.01,
+          "timestamp": "2026-11-10T15:01:32.323Z",
+          "timestamp_ms": 1794322892323,
+          "user_address": "0xe59b2e04fce23ce230e42b32cd267859864ccf2e"
+        }
+      ],
+      "checkpoint_timestamp": "2026-11-10T15:01:35.730Z",
+      "coin": "BTC",
+      "diffs_applied": 0,
+      "last_block_number": 1216268997,
+      "timestamp": "2026-11-10T15:01:35.730Z",
+      "total_ask_size": 0.37983,
+      "total_bid_size": 0.01729
+    }
+  ],
+  "meta": {
+    "count": 1,
+    "next_cursor": "cursor-2",
+    "request_id": "0871a898-c57d-4d87-a36d-89a9118f4e44",
+    "has_more": true,
+    "symbol": "BTC",
+    "venue": "hyperliquid"
+  }
+}

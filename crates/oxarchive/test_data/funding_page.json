@@ -1,0 +1,27 @@
+{
+  "success": true,
+  "data": [
+    {
+      "coin": "BTC",
+      "symbol": "BTC",
+      "timestamp": "2026-11-10T15:00:06.374Z",
+      "funding_rate": "0.0000125",
+      "premium": "-0.000095434"
+    },
+    {
+      "coin": "BTC",
+      "symbol": "BTC",
+      "timestamp": "2026-11-10T15:01:05.684Z",
+      "funding_rate": "0.0000125",
+      "premium": "-0.0001340034"
+    }
+  ],
+  "meta": {
+    "count": 2,
+    "next_cursor": "cursor-2",
+    "request_id": "68405364-224d-4a5e-b965-cf04a3f9748e",
+    "has_more": true,
+    "symbol": "BTC",
+    "venue": "hyperliquid"
+  }
+}

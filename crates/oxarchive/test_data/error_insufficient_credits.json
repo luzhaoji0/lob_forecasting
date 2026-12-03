@@ -1,0 +1,9 @@
+{
+  "success": false,
+  "code": 429,
+  "error_code": "insufficient_credits",
+  "error": "Monthly credit limit exceeded. Please upgrade your plan.",
+  "request_id": "3f2a9c71-5b0e-4d68-9a4c-7e1d2b6f8a05",
+  "credits_used": 50000,
+  "credits_limit": 50000
+}

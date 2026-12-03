@@ -11,6 +11,7 @@ trees) -> models are exported to ONNX and usually quantized for low-latency infe
 ```
 Cargo.toml              Rust workspace: shared package fields, dependency versions, lints, profiles
 crates/core/            lob-forecasting-core: shared Rust library
+crates/oxarchive/       lob-forecasting-oxarchive: 0xArchive REST client and response models
 crates/pyo3/            lob-forecasting-pyo3: the single PyO3 extension, built as lob_forecasting._lib
 python/pyproject.toml   Python project (uv + maturin); its environment is python/.venv
 python/lob_forecasting/ Python package
