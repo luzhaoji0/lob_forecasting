@@ -1,4 +1,4 @@
-//! `lob oxarchive`: account usage and data pulls.
+//! `lob oxarchive`: account usage, data pulls and verification.
 
 use std::{
     env,
@@ -6,11 +6,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::Context;
+use std::ops::Range;
+
+use anyhow::{Context, bail};
 use chrono::{DateTime, NaiveDate, NaiveTime};
 use clap::{Args, Subcommand, ValueEnum};
 use lob_forecasting_oxarchive::{
     Budget, Client, Credential, Dataset, Entry, Instrument, Plan, Store, pull,
+    verify::{self, CheckpointStatus, FileStatus},
 };
 
 #[derive(Debug, Subcommand)]
@@ -19,15 +22,17 @@ pub(crate) enum Command {
     Usage,
     /// Download market data into the data tree and record it in manifests
     Pull(PullArgs),
+    /// Check stored files against their manifests and replay the L4 book between checkpoints
+    Verify(VerifyArgs),
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct PullArgs {
+struct TargetArgs {
     /// Venue symbol, such as BTC
     #[arg(long)]
     symbol: String,
 
-    /// Datasets to download, comma-separated [default: all]
+    /// Datasets, comma-separated [default: all]
     #[arg(long, value_enum, value_delimiter = ',')]
     datasets: Vec<DatasetArg>,
 
@@ -38,6 +43,20 @@ pub(crate) struct PullArgs {
     /// End of the window in UTC, exclusive: RFC 3339 or YYYY-MM-DD
     #[arg(long, value_parser = parse_time_ms)]
     end: i64,
+
+    /// Root of the data tree [default: $HOME/data]
+    #[arg(long)]
+    data_root: Option<PathBuf>,
+
+    /// Root of the manifest tree
+    #[arg(long, default_value = "data_manifests")]
+    manifest_root: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct PullArgs {
+    #[command(flatten)]
+    target: TargetArgs,
 
     /// Most credits the run may spend
     #[arg(long, required_unless_present = "dry_run")]
@@ -50,14 +69,43 @@ pub(crate) struct PullArgs {
     /// List the partitions without downloading anything
     #[arg(long)]
     dry_run: bool,
+}
 
-    /// Root of the data tree [default: $HOME/data]
-    #[arg(long)]
-    data_root: Option<PathBuf>,
+#[derive(Debug, Args)]
+pub(crate) struct VerifyArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+}
 
-    /// Root of the manifest tree
-    #[arg(long, default_value = "data_manifests")]
-    manifest_root: PathBuf,
+#[derive(Debug)]
+struct Target {
+    store: Store,
+    instrument: Instrument,
+    datasets: Vec<Dataset>,
+    window: Range<i64>,
+}
+
+impl TargetArgs {
+    fn resolve(self) -> anyhow::Result<Target> {
+        let data_root = match self.data_root {
+            Some(data_root) => data_root,
+            None => PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join("data"),
+        };
+        let datasets = if self.datasets.is_empty() {
+            Dataset::ALL.to_vec()
+        } else {
+            self.datasets.into_iter().map(Dataset::from).collect()
+        };
+        Ok(Target {
+            store: Store {
+                data_root,
+                manifest_root: self.manifest_root,
+            },
+            instrument: Instrument::new(&self.symbol)?,
+            datasets,
+            window: self.start..self.end,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -85,6 +133,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Usage => usage(),
         Command::Pull(args) => run_pull(args),
+        Command::Verify(args) => run_verify(args),
     }
 }
 
@@ -107,26 +156,19 @@ fn usage() -> anyhow::Result<()> {
 }
 
 fn run_pull(args: PullArgs) -> anyhow::Result<()> {
-    let store = Store {
-        data_root: match args.data_root {
-            Some(data_root) => data_root,
-            None => PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join("data"),
-        },
-        manifest_root: args.manifest_root,
-    };
-    let datasets: Vec<Dataset> = if args.datasets.is_empty() {
-        Dataset::ALL.to_vec()
-    } else {
-        args.datasets.into_iter().map(Dataset::from).collect()
-    };
+    let Target {
+        store,
+        instrument,
+        datasets,
+        window,
+    } = args.target.resolve()?;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before 1970")?
         .as_millis();
     let now_ms = i64::try_from(now_ms).context("system clock is out of range")?;
-    let instrument = Instrument::new(&args.symbol)?;
-    let plan = Plan::new(&store, instrument, &datasets, args.start..args.end, now_ms)
-        .context("cannot plan the pull")?;
+    let plan =
+        Plan::new(&store, instrument, &datasets, window, now_ms).context("cannot plan the pull")?;
 
     println!(
         "{} to download, {} already stored, under {}",
@@ -160,6 +202,71 @@ fn run_pull(args: PullArgs) -> anyhow::Result<()> {
         budget.spent()
     );
     result.context("pull stopped early; run the same command again to resume")
+}
+
+fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
+    let Target {
+        store,
+        instrument,
+        datasets,
+        window,
+    } = args.target.resolve()?;
+    let (mut intact, mut unrecorded, mut problems) = (0_u64, 0_u64, 0_u64);
+
+    for (_, entry) in verify::recorded(&store, &instrument, &datasets, &window)? {
+        let Some(entry) = entry else {
+            unrecorded += 1;
+            continue;
+        };
+        let problem = match verify::check_file(&store.data_root, &entry)? {
+            FileStatus::Intact => {
+                intact += 1;
+                continue;
+            }
+            FileStatus::Missing => "missing",
+            FileStatus::SizeDiffers => "size differs from the manifest",
+            FileStatus::DigestDiffers => "SHA-256 differs from the manifest",
+            FileStatus::RowCountDiffers => "row count differs from the manifest",
+        };
+        problems += 1;
+        println!("  {}: {problem}", entry.path);
+    }
+    println!("files: {intact} intact, {problems} damaged, {unrecorded} partitions not recorded");
+
+    if datasets.contains(&Dataset::L4Diffs) {
+        let mut on_hour = |hour: &verify::HourReplay| {
+            let checkpoint = match hour.checkpoint {
+                CheckpointStatus::Absent => "no checkpoint".to_owned(),
+                CheckpointStatus::Anchor => "checkpoint starts the replay".to_owned(),
+                CheckpointStatus::Reproduced => "checkpoint reproduced".to_owned(),
+                CheckpointStatus::Diverged(difference) => format!(
+                    "checkpoint DIFFERS: {} missing, {} unexpected, {} changed, {} requeued",
+                    difference.missing,
+                    difference.unexpected,
+                    difference.changed,
+                    difference.requeued
+                ),
+            };
+            let diverged = matches!(hour.checkpoint, CheckpointStatus::Diverged(_));
+            if diverged || hour.out_of_order > 0 || hour.rejected > 0 {
+                problems += 1;
+            }
+            println!(
+                "  {}: {} diffs, {} out of order, {} refused, {checkpoint}",
+                hour.partition.data_path(&instrument),
+                hour.diffs,
+                hour.out_of_order,
+                hour.rejected
+            );
+        };
+        verify::replay(&store.data_root, &instrument, &window, &mut on_hour)
+            .context("cannot replay the L4 book")?;
+    }
+
+    if problems > 0 {
+        bail!("{problems} problems found");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -203,7 +310,7 @@ mod tests {
     fn pull_args(extra: &[&str]) -> PullArgs {
         match parse(extra).unwrap().command {
             crate::Command::Oxarchive(Command::Pull(args)) => args,
-            crate::Command::Oxarchive(Command::Usage) => panic!("parsed as usage"),
+            crate::Command::Oxarchive(other) => panic!("parsed as {other:?}"),
         }
     }
 
@@ -237,15 +344,15 @@ mod tests {
         let args = pull_args(&window);
 
         assert_eq!(
-            (args.start, args.end),
+            (args.target.start, args.target.end),
             (1_794_268_800_000, 1_794_355_200_000)
         );
         assert_eq!(args.max_credits, Some(500));
         assert_eq!(args.workers, 3);
-        assert!(args.datasets.is_empty());
+        assert!(args.target.datasets.is_empty());
         assert!(!args.dry_run);
-        assert_eq!(args.data_root, None);
-        assert_eq!(args.manifest_root, PathBuf::from("data_manifests"));
+        assert_eq!(args.target.data_root, None);
+        assert_eq!(args.target.manifest_root, PathBuf::from("data_manifests"));
     }
 
     #[rstest]
@@ -256,21 +363,51 @@ mod tests {
             "--end",
             "2026-11-11",
             "--dry-run",
+            "--data-root",
+            "/data",
             "--datasets",
             "l4-diffs,l4-checkpoints,open-interest",
         ];
 
-        let args = pull_args(&extra);
+        let target = pull_args(&extra).target.resolve().unwrap();
 
-        let datasets: Vec<Dataset> = args.datasets.into_iter().map(Dataset::from).collect();
         assert_eq!(
-            datasets,
+            target.datasets,
             [
                 Dataset::L4Diffs,
                 Dataset::L4Checkpoints,
                 Dataset::OpenInterest
             ]
         );
+        assert_eq!(target.window, 1_794_268_800_000..1_794_355_200_000);
+        assert_eq!(target.instrument.symbol(), "BTC");
+    }
+
+    #[rstest]
+    fn test_verify_takes_the_same_target_as_pull() {
+        let arguments = [
+            "lob",
+            "oxarchive",
+            "verify",
+            "--symbol",
+            "BTC",
+            "--start",
+            "2026-11-10T15:00:00Z",
+            "--end",
+            "2026-11-10T17:00:00Z",
+            "--data-root",
+            "/data",
+        ];
+
+        let cli = Cli::try_parse_from(arguments).unwrap();
+
+        let crate::Command::Oxarchive(Command::Verify(args)) = cli.command else {
+            panic!("parsed as another command");
+        };
+        let target = args.target.resolve().unwrap();
+        assert_eq!(target.datasets, Dataset::ALL);
+        assert_eq!(target.window, 1_794_322_800_000..1_794_330_000_000);
+        assert_eq!(target.store.data_root, PathBuf::from("/data"));
     }
 
     #[rstest]

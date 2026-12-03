@@ -3,7 +3,7 @@
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     marker::PhantomData,
     path::{Path, PathBuf},
     sync::Arc,
@@ -163,6 +163,18 @@ fn widen<T: Copy + Ord>(range: &mut Option<(T, T)>, value: T) {
         Some((low, high)) => (low.min(value), high.max(value)),
         None => (value, value),
     });
+}
+
+pub(crate) fn sha256(file: &mut File) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hex(&hasher.finalize()));
+        }
+        hasher.update(&buffer[..read]);
+    }
 }
 
 fn hex(digest: &[u8]) -> String {

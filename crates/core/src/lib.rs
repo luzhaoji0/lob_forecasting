@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod l4_book;
+
 /// Version of the Rust workspace, as declared in the root `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

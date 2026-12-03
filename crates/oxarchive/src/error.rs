@@ -94,12 +94,12 @@ pub enum Error {
         source: io::Error,
     },
 
-    /// Records could not be encoded as Parquet.
-    #[error("cannot write Parquet file {}: {source}", .path.display())]
+    /// A Parquet file could not be written, or does not hold what its dataset requires.
+    #[error("Parquet file {}: {source}", .path.display())]
     Parquet {
-        /// File being written.
+        /// File being written or read.
         path: PathBuf,
-        /// Underlying encoder error.
+        /// Underlying Parquet error.
         #[source]
         source: ParquetError,
     },

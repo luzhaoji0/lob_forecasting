@@ -618,6 +618,7 @@ name = "lob-forecasting-core"
 version = "0.1.0"
 dependencies = [
  "rstest",
+ "thiserror",
 ]
 
 [[package]]
@@ -627,6 +628,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "chrono",
+ "lob-forecasting-core",
  "parquet",
  "rstest",
  "serde",

@@ -1,5 +1,7 @@
 //! Datasets, time partitions and their paths under the data root.
 
+use std::ops::Range;
+
 use chrono::{DateTime, Utc};
 
 use crate::{client::TimeWindow, error::Error};
@@ -114,6 +116,25 @@ impl Partition {
         Ok(Self { dataset, start })
     }
 
+    /// Returns the partitions of `dataset` that overlap `window`, a half-open range of Unix
+    /// milliseconds, in time order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a bound of `window` is outside the range of representable dates.
+    pub fn covering(dataset: Dataset, window: &Range<i64>) -> Result<Vec<Self>, Error> {
+        let mut partitions = Vec::new();
+        if window.is_empty() {
+            return Ok(partitions);
+        }
+        let mut partition = Self::containing(dataset, window.start)?;
+        while partition.start_ms() < window.end {
+            partitions.push(partition);
+            partition = Self::containing(dataset, partition.end_ms())?;
+        }
+        Ok(partitions)
+    }
+
     /// Returns the dataset the partition belongs to.
     #[must_use]
     pub const fn dataset(&self) -> Dataset {
@@ -225,6 +246,24 @@ mod tests {
             }
         );
         assert_eq!(next.start_ms(), end_ms);
+    }
+
+    #[rstest]
+    #[case(HOUR_START_MS + 1..HOUR_START_MS + 2, 1)]
+    #[case(HOUR_START_MS..HOUR_START_MS + 2 * HOUR_MS, 2)]
+    #[case(HOUR_START_MS + HOUR_MS - 1..HOUR_START_MS + 2 * HOUR_MS + 1, 3)]
+    #[case(HOUR_START_MS..HOUR_START_MS, 0)]
+    fn test_covering_lists_each_overlapping_partition(
+        #[case] window: Range<i64>,
+        #[case] count: usize,
+    ) {
+        let partitions = Partition::covering(Dataset::L4Diffs, &window).unwrap();
+
+        let starts: Vec<i64> = partitions.iter().map(Partition::start_ms).collect();
+        let expected: Vec<i64> = (0..count as i64)
+            .map(|hour| HOUR_START_MS + hour * HOUR_MS)
+            .collect();
+        assert_eq!(starts, expected);
     }
 
     #[rstest]

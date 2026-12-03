@@ -10,7 +10,7 @@ trees) -> models are exported to ONNX and usually quantized for low-latency infe
 
 ```
 Cargo.toml              Rust workspace: shared package fields, dependency versions, lints, profiles
-crates/cli/             lob-forecasting-cli: the `lob` binary (vendor data pulls)
+crates/cli/             lob-forecasting-cli: the `lob` binary (vendor data pulls and verification)
 crates/core/            lob-forecasting-core: shared Rust library
 crates/oxarchive/       lob-forecasting-oxarchive: 0xArchive REST client, Parquet files, manifests
 crates/pyo3/            lob-forecasting-pyo3: the single PyO3 extension, built as lob_forecasting._lib

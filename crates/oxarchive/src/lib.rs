@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod models;
 pub mod pull;
 pub mod table;
+pub mod verify;
 pub mod writer;
 
 pub use crate::{

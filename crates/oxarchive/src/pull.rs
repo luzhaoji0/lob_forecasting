@@ -123,13 +123,11 @@ impl Plan {
             .into_iter()
             .filter(|dataset| datasets.contains(dataset))
         {
-            let mut partition = Partition::containing(dataset, window.start)?;
-            while partition.start_ms() < window.end {
+            for partition in Partition::covering(dataset, &window)? {
                 if partition.end_ms() > now_ms {
                     return Err(invalid("a partition has not ended yet"));
                 }
                 plan.add(store, partition)?;
-                partition = Partition::containing(dataset, partition.end_ms())?;
             }
         }
         Ok(plan)
