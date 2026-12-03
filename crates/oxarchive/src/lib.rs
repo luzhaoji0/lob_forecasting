@@ -9,6 +9,7 @@ pub mod error;
 pub mod layout;
 pub mod manifest;
 pub mod models;
+pub mod pull;
 pub mod table;
 pub mod writer;
 
@@ -18,6 +19,7 @@ pub use crate::{
     error::Error,
     layout::{Dataset, Instrument, Partition},
     manifest::{Entry, Manifest, SourceRequest},
+    pull::{Budget, Plan, Store},
     table::Table,
     writer::{FileSummary, TableWriter},
 };

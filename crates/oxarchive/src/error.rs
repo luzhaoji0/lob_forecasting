@@ -115,6 +115,26 @@ pub enum Error {
         #[source]
         source: serde_json::Error,
     },
+
+    /// A pull window is empty or reaches past the present.
+    #[error("invalid window {start_ms}..{end_ms} ms: {reason}")]
+    InvalidWindow {
+        /// First millisecond of the window.
+        start_ms: i64,
+        /// First millisecond after the window.
+        end_ms: i64,
+        /// Which rule the window broke.
+        reason: &'static str,
+    },
+
+    /// The credit budget of a pull cannot cover the next page.
+    #[error("credit cap of {cap} reached with {spent} spent")]
+    CreditCapReached {
+        /// Credits the run may spend.
+        cap: u64,
+        /// Credits billed or set aside when the page was refused.
+        spent: u64,
+    },
 }
 
 impl Error {
