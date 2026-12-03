@@ -1,0 +1,27 @@
+[package]
+name = "lob-forecasting-cli"
+description = "The lob command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lob"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+dotenvy = { workspace = true }
+lob-forecasting-oxarchive = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }

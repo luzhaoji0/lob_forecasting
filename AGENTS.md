@@ -10,6 +10,7 @@ trees) -> models are exported to ONNX and usually quantized for low-latency infe
 
 ```
 Cargo.toml              Rust workspace: shared package fields, dependency versions, lints, profiles
+crates/cli/             lob-forecasting-cli: the `lob` binary (vendor data pulls)
 crates/core/            lob-forecasting-core: shared Rust library
 crates/oxarchive/       lob-forecasting-oxarchive: 0xArchive REST client, Parquet files, manifests
 crates/pyo3/            lob-forecasting-pyo3: the single PyO3 extension, built as lob_forecasting._lib
@@ -17,6 +18,7 @@ python/pyproject.toml   Python project (uv + maturin); its environment is python
 python/lob_forecasting/ Python package
 python/tests/           pytest suite
 checkpoints/released/   the only model artifacts that may be committed
+data_manifests/         manifests of the vendor data under $HOME/data
 Makefile                every routine command; run `make help`
 .github/workflows/      CI: the same hooks and tests that run locally
 ```
@@ -44,6 +46,7 @@ Run commands from the repository root through `make`; `make help` lists every ta
 | --- | --- |
 | `make install` | Fresh setup: sync `python/.venv` and build the PyO3 extension |
 | `make build` | Rebuild the PyO3 extension (release) |
+| `make build-cli` | Build the `lob` binary (release) at `target/release/lob` |
 | `make format` | Format Rust and Python in place |
 | `make lint` | Format check, clippy (`-D warnings`), ruff, ty |
 | `make test` | Rust tests (nextest plus doc tests) and pytest |

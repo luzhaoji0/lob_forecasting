@@ -31,6 +31,10 @@ build:  #-- Build the PyO3 extension (release) into python/lob_forecasting
 build-debug:  #-- Build the PyO3 extension unoptimized
 	$(UV_RUN) maturin develop --locked
 
+.PHONY: build-cli
+build-cli:  #-- Build the lob command-line tool (release) at target/release/lob
+	cargo build --release --locked -p lob-forecasting-cli
+
 .PHONY: install
 install: sync build  #-- Full setup from a fresh clone
 
