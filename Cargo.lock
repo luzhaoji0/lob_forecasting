@@ -640,6 +640,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lob-forecasting-preprocess"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "lob-forecasting-pyo3"
 version = "0.1.0"
 dependencies = [
