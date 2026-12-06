@@ -10,6 +10,7 @@ pub mod layout;
 pub mod manifest;
 pub mod models;
 pub mod pull;
+pub mod reader;
 pub mod table;
 pub mod verify;
 pub mod writer;

@@ -8,29 +8,17 @@ use std::{
     path::Path,
 };
 
-use arrow_array::{
-    Array, ArrowPrimitiveType, PrimitiveArray, RecordBatch, StringArray,
-    cast::AsArray,
-    types::{Float64Type, UInt32Type, UInt64Type},
-};
 use lob_forecasting_core::l4_book::{L4Book, Order, Side};
-use parquet::{
-    arrow::{
-        ProjectionMask,
-        arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder},
-    },
-    errors::ParquetError,
-};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::{
     error::Error,
     layout::{Dataset, Instrument, Partition},
     manifest::{Entry, Manifest},
     pull::Store,
+    reader::{Checkpoint, DiffReader},
     writer,
 };
-
-const BATCH_ROWS: usize = 65_536;
 
 /// How a data file compares with its manifest entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,14 +153,15 @@ pub fn replay(
     let mut book: Option<L4Book> = None;
     let mut last_key = None;
     for partition in Partition::covering(Dataset::L4Diffs, window)? {
-        let diffs_path = data_root.join(partition.data_path(instrument));
-        let Some(batches) = open(&diffs_path, DiffColumns::NAMES)? else {
+        let Some(diffs) = DiffReader::open(&data_root.join(partition.data_path(instrument)))?
+        else {
             book = None;
             last_key = None;
             continue;
         };
         let checkpoints = Partition::containing(Dataset::L4Checkpoints, partition.start_ms())?;
-        let mut checkpoint = Checkpoint::read(&data_root.join(checkpoints.data_path(instrument)))?;
+        let checkpoint_path = data_root.join(checkpoints.data_path(instrument));
+        let mut checkpoint = Checkpoint::read(&checkpoint_path)?;
         let mut hour = HourReplay {
             partition,
             diffs: 0,
@@ -181,250 +170,79 @@ pub fn replay(
             checkpoint: CheckpointStatus::Absent,
         };
 
-        for batch in batches {
-            let batch = batch.map_err(|e| Error::parquet(&diffs_path)(e.into()))?;
-            let columns = DiffColumns::new(&batch, &diffs_path)?;
-            for row in 0..batch.num_rows() {
-                let key = (columns.block_number.value(row), columns.seq.value(row));
-                if last_key.is_some_and(|last| key <= last) {
-                    hour.out_of_order += 1;
-                }
-                last_key = Some(key);
-                if let Some(pending) = checkpoint.take_if(|pending| key.0 > pending.last_block) {
-                    hour.checkpoint = pending.settle(&mut book, &checkpoints, instrument)?;
-                }
-                if let Some(book) = &mut book
-                    && !columns.apply(row, book)
-                {
-                    hour.rejected += 1;
-                }
-                hour.diffs += 1;
+        for diff in diffs {
+            let diff = diff?;
+            let key = (diff.block_number, diff.seq);
+            if last_key.is_some_and(|last| key <= last) {
+                hour.out_of_order += 1;
             }
+            last_key = Some(key);
+            if let Some(pending) = checkpoint.take_if(|pending| key.0 > pending.last_block_number) {
+                hour.checkpoint = settle(&pending, &mut book, &checkpoint_path)?;
+            }
+            if let Some(book) = &mut book
+                && diff.apply(book).is_err()
+            {
+                hour.rejected += 1;
+            }
+            hour.diffs += 1;
         }
         if let Some(pending) = checkpoint {
-            hour.checkpoint = pending.settle(&mut book, &checkpoints, instrument)?;
+            hour.checkpoint = settle(&pending, &mut book, &checkpoint_path)?;
         }
         on_hour(&hour);
     }
     Ok(())
 }
 
-fn open(path: &Path, columns: &[&str]) -> Result<Option<ParquetRecordBatchReader>, Error> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::io(path)(e)),
-    };
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(Error::parquet(path))?;
-    let projection = ProjectionMask::columns(builder.parquet_schema(), columns.iter().copied());
-    let reader = builder
-        .with_projection(projection)
-        .with_batch_size(BATCH_ROWS)
-        .build();
-    reader.map(Some).map_err(Error::parquet(path))
-}
-
-fn invalid(path: &Path, reason: String) -> Error {
-    Error::parquet(path)(ParquetError::General(reason))
-}
-
-fn primitive<'a, T: ArrowPrimitiveType>(
-    batch: &'a RecordBatch,
-    name: &str,
+/// Compares `checkpoint` with the replayed book, if there is one, then restarts the book from
+/// the checkpoint stored at `path`.
+fn settle(
+    checkpoint: &Checkpoint,
+    book: &mut Option<L4Book>,
     path: &Path,
-) -> Result<&'a PrimitiveArray<T>, Error> {
-    batch
-        .column_by_name(name)
-        .and_then(|column| column.as_primitive_opt::<T>())
-        .ok_or_else(|| invalid(path, format!("column {name} is absent or has another type")))
+) -> Result<CheckpointStatus, Error> {
+    let status = book
+        .as_ref()
+        .map_or(CheckpointStatus::Anchor, |book| compare(checkpoint, book));
+    let anchored = checkpoint.book();
+    *book = Some(anchored.map_err(|e| Error::invalid(path, e.to_string()))?);
+    Ok(status)
 }
 
-fn strings<'a>(batch: &'a RecordBatch, name: &str, path: &Path) -> Result<&'a StringArray, Error> {
-    batch
-        .column_by_name(name)
-        .and_then(|column| column.as_string_opt::<i32>())
-        .ok_or_else(|| invalid(path, format!("column {name} is absent or has another type")))
-}
-
-fn side(code: &str) -> Option<Side> {
-    match code {
-        "B" => Some(Side::Bid),
-        "A" => Some(Side::Ask),
-        _ => None,
+fn compare(checkpoint: &Checkpoint, book: &L4Book) -> CheckpointStatus {
+    let (bids, asks) = (&checkpoint.bids, &checkpoint.asks);
+    if book.orders(Side::Bid).eq(bids) && book.orders(Side::Ask).eq(asks) {
+        return CheckpointStatus::Reproduced;
     }
-}
-
-struct DiffColumns<'a> {
-    block_number: &'a PrimitiveArray<UInt64Type>,
-    seq: &'a PrimitiveArray<UInt32Type>,
-    oid: &'a PrimitiveArray<UInt64Type>,
-    side: &'a StringArray,
-    price: &'a PrimitiveArray<Float64Type>,
-    diff_type: &'a StringArray,
-    new_size: &'a PrimitiveArray<Float64Type>,
-    insert_before: &'a PrimitiveArray<UInt64Type>,
-}
-
-impl<'a> DiffColumns<'a> {
-    const NAMES: &'static [&'static str] = &[
-        "block_number",
-        "seq",
-        "oid",
-        "side",
-        "price",
-        "diff_type",
-        "new_size",
-        "insert_before",
-    ];
-
-    fn new(batch: &'a RecordBatch, path: &Path) -> Result<Self, Error> {
-        Ok(Self {
-            block_number: primitive(batch, "block_number", path)?,
-            seq: primitive(batch, "seq", path)?,
-            oid: primitive(batch, "oid", path)?,
-            side: strings(batch, "side", path)?,
-            price: primitive(batch, "price", path)?,
-            diff_type: strings(batch, "diff_type", path)?,
-            new_size: primitive(batch, "new_size", path)?,
-            insert_before: primitive(batch, "insert_before", path)?,
-        })
-    }
-
-    /// Applies the diff at `row` and returns whether the book accepted it.
-    fn apply(&self, row: usize, book: &mut L4Book) -> bool {
-        let oid = self.oid.value(row);
-        let new_size = self
-            .new_size
-            .is_valid(row)
-            .then(|| self.new_size.value(row));
-        let applied = match (self.diff_type.value(row), new_size) {
-            ("new", Some(size)) => side(self.side.value(row)).map(|side| {
-                let order = Order {
-                    oid,
-                    side,
-                    price: self.price.value(row),
-                    size,
-                };
-                let before = self
-                    .insert_before
-                    .is_valid(row)
-                    .then(|| self.insert_before.value(row));
-                book.insert(order, before)
-            }),
-            ("update", Some(size)) => Some(book.set_size(oid, size)),
-            ("remove", _) => Some(book.remove(oid).map(drop)),
-            _ => None,
-        };
-        matches!(applied, Some(Ok(())))
-    }
-}
-
-struct Checkpoint {
-    last_block: u64,
-    bids: Vec<Order>,
-    asks: Vec<Order>,
-}
-
-impl Checkpoint {
-    const NAMES: &'static [&'static str] = &["last_block_number", "oid", "side", "price", "size"];
-
-    /// Reads the checkpoint stored at `path`; `None` when the file is absent or has no rows.
-    fn read(path: &Path) -> Result<Option<Self>, Error> {
-        let Some(batches) = open(path, Self::NAMES)? else {
-            return Ok(None);
-        };
-        let mut checkpoint: Option<Self> = None;
-        for batch in batches {
-            let batch = batch.map_err(|e| Error::parquet(path)(e.into()))?;
-            let last_block = primitive::<UInt64Type>(&batch, "last_block_number", path)?;
-            let oid = primitive::<UInt64Type>(&batch, "oid", path)?;
-            let sides = strings(&batch, "side", path)?;
-            let price = primitive::<Float64Type>(&batch, "price", path)?;
-            let size = primitive::<Float64Type>(&batch, "size", path)?;
-            for row in 0..batch.num_rows() {
-                let checkpoint = checkpoint.get_or_insert_with(|| Self {
-                    last_block: last_block.value(row),
-                    bids: Vec::new(),
-                    asks: Vec::new(),
-                });
-                if last_block.value(row) != checkpoint.last_block {
-                    return Err(invalid(
-                        path,
-                        "more than one checkpoint in the file".to_owned(),
-                    ));
-                }
-                let side = side(sides.value(row))
-                    .ok_or_else(|| invalid(path, format!("unknown side {:?}", sides.value(row))))?;
-                let order = Order {
-                    oid: oid.value(row),
-                    side,
-                    price: price.value(row),
-                    size: size.value(row),
-                };
-                match side {
-                    Side::Bid => checkpoint.bids.push(order),
-                    Side::Ask => checkpoint.asks.push(order),
-                }
-            }
+    let expected: HashMap<u64, &Order> = bids
+        .iter()
+        .chain(asks)
+        .map(|order| (order.oid, order))
+        .collect();
+    let replayed = || book.orders(Side::Bid).chain(book.orders(Side::Ask));
+    let mut difference = BookDifference {
+        missing: expected
+            .keys()
+            .filter(|oid| book.get(**oid).is_none())
+            .count() as u64,
+        ..BookDifference::default()
+    };
+    for order in replayed() {
+        match expected.get(&order.oid) {
+            None => difference.unexpected += 1,
+            Some(expected) if *expected != order => difference.changed += 1,
+            Some(_) => {}
         }
-        Ok(checkpoint)
     }
-
-    /// Compares the checkpoint with the replayed book, if there is one, then restarts the book
-    /// from the checkpoint.
-    fn settle(
-        self,
-        book: &mut Option<L4Book>,
-        partition: &Partition,
-        instrument: &Instrument,
-    ) -> Result<CheckpointStatus, Error> {
-        let status = book
-            .as_ref()
-            .map_or(CheckpointStatus::Anchor, |book| self.compare(book));
-        let mut anchored = L4Book::new();
-        for order in self.bids.iter().chain(&self.asks) {
-            anchored
-                .insert(*order, None)
-                .map_err(|e| invalid(Path::new(&partition.data_path(instrument)), e.to_string()))?;
-        }
-        *book = Some(anchored);
-        Ok(status)
+    if difference.missing == 0 && difference.unexpected == 0 {
+        let stored = bids.iter().chain(asks);
+        difference.requeued = stored
+            .zip(replayed())
+            .filter(|(a, b)| a.oid != b.oid)
+            .count() as u64;
     }
-
-    fn compare(&self, book: &L4Book) -> CheckpointStatus {
-        if book.orders(Side::Bid).eq(&self.bids) && book.orders(Side::Ask).eq(&self.asks) {
-            return CheckpointStatus::Reproduced;
-        }
-        let expected: HashMap<u64, &Order> = self
-            .bids
-            .iter()
-            .chain(&self.asks)
-            .map(|order| (order.oid, order))
-            .collect();
-        let replayed = || book.orders(Side::Bid).chain(book.orders(Side::Ask));
-        let mut difference = BookDifference {
-            missing: expected
-                .keys()
-                .filter(|oid| book.get(**oid).is_none())
-                .count() as u64,
-            ..BookDifference::default()
-        };
-        for order in replayed() {
-            match expected.get(&order.oid) {
-                None => difference.unexpected += 1,
-                Some(expected) if *expected != order => difference.changed += 1,
-                Some(_) => {}
-            }
-        }
-        if difference.missing == 0 && difference.unexpected == 0 {
-            let stored = self.bids.iter().chain(&self.asks);
-            difference.requeued = stored
-                .zip(replayed())
-                .filter(|(a, b)| a.oid != b.oid)
-                .count() as u64;
-        }
-        CheckpointStatus::Diverged(difference)
-    }
+    CheckpointStatus::Diverged(difference)
 }
 
 #[cfg(test)]

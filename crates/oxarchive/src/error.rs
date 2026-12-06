@@ -151,4 +151,9 @@ impl Error {
             source,
         }
     }
+
+    /// A Parquet file that can be read but does not hold what its dataset requires.
+    pub(crate) fn invalid(path: &Path, reason: String) -> Self {
+        Self::parquet(path)(ParquetError::General(reason))
+    }
 }
