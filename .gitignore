@@ -18,11 +18,12 @@ python/lob_forecasting/*.pyd
 
 # Secrets
 .env
+local/
 
 # Data and model artifacts
 data/
-checkpoints/
-!checkpoints/released/
+/checkpoints/*
+!/checkpoints/released/
 
 # Editors and OS
 .idea/
