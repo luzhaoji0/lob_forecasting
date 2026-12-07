@@ -124,6 +124,12 @@ impl Records {
         self.rows
     }
 
+    /// Removes every row.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.rows = 0;
+    }
+
     /// Appends one row; `fill` writes its values in column order.
     ///
     /// # Panics
@@ -274,6 +280,23 @@ mod tests {
         expected.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc0]);
         assert_eq!(file, expected);
         assert_eq!(records.rows(), 2);
+    }
+
+    #[rstest]
+    fn test_cleared_array_is_written_without_rows() {
+        let mut records = mixed();
+        let empty = file(&records);
+        records.push(|row| {
+            row.u32(1);
+            row.u8(1);
+            row.i8(1);
+            row.f32(1.0);
+        });
+
+        records.clear();
+
+        assert_eq!(records.rows(), 0);
+        assert_eq!(file(&records), empty);
     }
 
     #[rstest]

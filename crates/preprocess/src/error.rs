@@ -28,7 +28,21 @@ pub enum Error {
         source: serde_json::Error,
     },
 
-    /// A spec holds a value outside its allowed range.
+    /// Stored vendor data could not be read.
+    #[error(transparent)]
+    Source(#[from] lob_forecasting_oxarchive::Error),
+
+    /// A stored checkpoint does not describe a book.
+    #[error("{}: {source}", .path.display())]
+    Checkpoint {
+        /// Checkpoint file.
+        path: PathBuf,
+        /// Why the book refused an order of the checkpoint.
+        #[source]
+        source: lob_forecasting_core::l4_book::BookError,
+    },
+
+    /// A spec holds a value outside its allowed range, or names something that does not exist.
     #[error("invalid spec: {0}")]
     InvalidSpec(String),
 

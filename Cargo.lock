@@ -644,6 +644,8 @@ name = "lob-forecasting-preprocess"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "lob-forecasting-core",
+ "lob-forecasting-oxarchive",
  "rstest",
  "serde",
  "serde_json",

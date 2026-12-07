@@ -14,6 +14,8 @@ workspace = true
 
 [dependencies]
 chrono = { workspace = true }
+lob-forecasting-core = { workspace = true }
+lob-forecasting-oxarchive = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
