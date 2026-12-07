@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use lob_forecasting_core::l4_book::{L4Book, Side};
+use lob_forecasting_core::l4_book::{L4Book, Level, Side};
 use lob_forecasting_oxarchive::{
     Dataset, Instrument, Partition,
     layout::HOUR_MS,
@@ -22,6 +22,8 @@ pub(crate) enum Phase {
     Warmup,
     /// The hour itself.
     Hour,
+    /// The hour after, replayed for the future that targets need.
+    Ahead,
 }
 
 /// What a diff did to its order.
@@ -38,31 +40,33 @@ pub(crate) enum Kind {
     Clear,
 }
 
-/// Best prices of a book; a side without an open order has none.
+/// Best price levels of a book; a side without an open order has none.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Quote {
-    pub(crate) bid: Option<f64>,
-    pub(crate) ask: Option<f64>,
+    pub(crate) bid: Option<Level>,
+    pub(crate) ask: Option<Level>,
 }
 
 impl Quote {
     fn of(book: &L4Book) -> Self {
         Self {
-            bid: book.best_price(Side::Bid),
-            ask: book.best_price(Side::Ask),
+            bid: book.levels(Side::Bid).next(),
+            ask: book.levels(Side::Ask).next(),
         }
     }
 
-    pub(crate) const fn best(self, side: Side) -> Option<f64> {
-        match side {
+    /// Returns the best price of `side`.
+    pub(crate) fn best(self, side: Side) -> Option<f64> {
+        let level = match side {
             Side::Bid => self.bid,
             Side::Ask => self.ask,
-        }
+        };
+        level.map(|level| level.price)
     }
 
     /// Returns the mean of the best bid and ask; `None` unless both sides have an open order.
     pub(crate) fn mid(self) -> Option<f64> {
-        Some(f64::midpoint(self.bid?, self.ask?))
+        Some(f64::midpoint(self.bid?.price, self.ask?.price))
     }
 }
 
@@ -117,7 +121,8 @@ struct OpenSegment {
     row: u32,
 }
 
-/// The steps of one hour, preceded by those of the hour before it.
+/// The steps of one hour, preceded by those of the hour before it and, on request, followed by
+/// those of the hour after it.
 ///
 /// The book starts from the first checkpoint found, in the hour before or else in the hour
 /// itself, and every later diff is applied in file order. Diffs before that checkpoint produce
@@ -133,28 +138,48 @@ pub(crate) struct HourStream {
 }
 
 impl HourStream {
-    /// Opens the replay of the hour that starts at `hour_start_ms`; `None` when the diff file
-    /// of the hour does not exist.
+    /// Returns whether the diff file of the hour that starts at `hour_start_ms` exists.
+    pub(crate) fn has_source(
+        data_root: &Path,
+        instrument: &Instrument,
+        hour_start_ms: i64,
+    ) -> Result<bool, Error> {
+        let hour = Partition::containing(Dataset::L4Diffs, hour_start_ms)?;
+        Ok(data_root.join(hour.data_path(instrument)).is_file())
+    }
+
+    /// Opens the replay of the hour that starts at `hour_start_ms`, continued into the hour
+    /// after it when `ahead` is set; `None` when the diff file of the hour does not exist.
     pub(crate) fn open(
         data_root: &Path,
         instrument: &Instrument,
         hour_start_ms: i64,
+        ahead: bool,
     ) -> Result<Option<Self>, Error> {
-        let hour = Partition::containing(Dataset::L4Diffs, hour_start_ms)?;
-        if !data_root.join(hour.data_path(instrument)).is_file() {
+        if !Self::has_source(data_root, instrument, hour_start_ms)? {
             return Ok(None);
         }
-        let segments = [
-            (Phase::Warmup, hour.start_ms() - HOUR_MS),
-            (Phase::Hour, hour.start_ms()),
-        ];
+        let hour = Partition::containing(Dataset::L4Diffs, hour_start_ms)?;
+        let mut pending = VecDeque::from([
+            Segment {
+                phase: Phase::Warmup,
+                start_ms: hour.start_ms() - HOUR_MS,
+            },
+            Segment {
+                phase: Phase::Hour,
+                start_ms: hour.start_ms(),
+            },
+        ]);
+        if ahead {
+            pending.push_back(Segment {
+                phase: Phase::Ahead,
+                start_ms: hour.end_ms(),
+            });
+        }
         Ok(Some(Self {
             data_root: data_root.to_owned(),
             instrument: instrument.clone(),
-            pending: segments
-                .into_iter()
-                .map(|(phase, start_ms)| Segment { phase, start_ms })
-                .collect(),
+            pending,
             open: None,
             book: None,
             quote: Quote::default(),
@@ -167,8 +192,13 @@ impl HourStream {
         self.skipped
     }
 
+    /// Returns the book as the last step left it; `None` before the first step.
+    pub(crate) const fn book(&self) -> Option<&L4Book> {
+        self.book.as_ref()
+    }
+
     /// Applies diffs until one changes the book and returns it as a step; `None` after the last
-    /// diff of the hour.
+    /// diff of the last hour.
     pub(crate) fn next_step(&mut self) -> Result<Option<Step>, Error> {
         loop {
             let Some(open) = &mut self.open else {
@@ -363,6 +393,20 @@ pub(crate) mod testing {
         writer.finish().unwrap();
     }
 
+    /// A quote from the `(price, size)` of the best bid and of the best ask.
+    pub(crate) const fn quote(bid: (f64, f64), ask: (f64, f64)) -> Quote {
+        Quote {
+            bid: Some(Level {
+                price: bid.0,
+                size: bid.1,
+            }),
+            ask: Some(Level {
+                price: ask.0,
+                size: ask.1,
+            }),
+        }
+    }
+
     pub(crate) const NEW: fn(f64) -> (DiffType, Option<f64>) = |size| (DiffType::New, Some(size));
     pub(crate) const UPDATE: fn(f64) -> (DiffType, Option<f64>) =
         |size| (DiffType::Update, Some(size));
@@ -420,8 +464,8 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    fn steps(dir: &TempDir) -> (Vec<Step>, Skipped) {
-        let mut stream = HourStream::open(dir.path(), &instrument(), HOUR_MS_15)
+    fn steps(dir: &TempDir, ahead: bool) -> (Vec<Step>, Skipped) {
+        let mut stream = HourStream::open(dir.path(), &instrument(), HOUR_MS_15, ahead)
             .unwrap()
             .unwrap();
         let mut steps = Vec::new();
@@ -431,10 +475,26 @@ mod tests {
         (steps, stream.skipped())
     }
 
-    const fn quote(bid: f64, ask: f64) -> Quote {
-        Quote {
-            bid: Some(bid),
-            ask: Some(ask),
+    fn step(
+        (phase, row, block): (Phase, u32, i64),
+        (kind, side, price, size): (Kind, Side, f64, f64),
+        (before, after): (Quote, Quote),
+    ) -> Step {
+        let hour = match phase {
+            Phase::Warmup => -1,
+            Phase::Hour => 0,
+            Phase::Ahead => 1,
+        };
+        Step {
+            phase,
+            row,
+            ts_ms: HOUR_MS_15 + hour * HOUR_MS + block,
+            kind,
+            side,
+            price,
+            size,
+            before,
+            after,
         }
     }
 
@@ -442,42 +502,58 @@ mod tests {
     fn test_hour_is_replayed_after_the_hour_before(dir: TempDir) {
         store_two_hours(dir.path());
 
-        let (steps, skipped) = steps(&dir);
+        let (steps, skipped) = steps(&dir, false);
 
-        let step = |phase, row, block: i64, kind, side, price, size, before, after| Step {
-            phase,
-            row,
-            ts_ms: HOUR_MS_15 + block + if phase == Phase::Hour { 0 } else { -HOUR_MS },
-            kind,
-            side,
-            price,
-            size,
-            before,
-            after,
-        };
         let (warmup, hour) = (Phase::Warmup, Phase::Hour);
         let (bid, ask) = (Side::Bid, Side::Ask);
-        let (wide, tight, lower) = (quote(100.0, 102.0), quote(100.0, 101.0), quote(99.0, 101.0));
+        let start = quote((100.0, 1.0), (102.0, 5.0));
+        let joined = quote((100.0, 4.0), (102.0, 5.0));
+        let tight = quote((100.0, 4.0), (101.0, 4.0));
+        let hit = quote((100.0, 3.0), (101.0, 4.0));
+        let lower = quote((99.0, 2.0), (101.0, 4.0));
+        let wide = quote((99.0, 2.0), (102.0, 5.0));
         assert_eq!(
             steps,
             [
-                step(warmup, 1, 11, Kind::Submit, bid, 100.0, 3.0, wide, wide),
-                step(warmup, 2, 12, Kind::Submit, ask, 101.0, 4.0, wide, tight),
-                step(hour, 0, 20, Kind::Execute, bid, 100.0, 1.0, tight, tight),
-                step(hour, 1, 20, Kind::Execute, bid, 100.0, 3.0, tight, lower),
-                step(hour, 2, 20, Kind::Clear, bid, 100.0, 0.0, lower, lower),
-                step(hour, 3, 20, Kind::Clear, bid, 100.0, 0.0, lower, lower),
-                step(hour, 5, 21, Kind::Submit, bid, 60.0, 7.0, lower, lower),
                 step(
-                    hour,
-                    6,
-                    25,
-                    Kind::Cancel,
-                    ask,
-                    101.0,
-                    4.0,
-                    lower,
-                    quote(99.0, 102.0)
+                    (warmup, 1, 11),
+                    (Kind::Submit, bid, 100.0, 3.0),
+                    (start, joined)
+                ),
+                step(
+                    (warmup, 2, 12),
+                    (Kind::Submit, ask, 101.0, 4.0),
+                    (joined, tight)
+                ),
+                step(
+                    (hour, 0, 20),
+                    (Kind::Execute, bid, 100.0, 1.0),
+                    (tight, hit)
+                ),
+                step(
+                    (hour, 1, 20),
+                    (Kind::Execute, bid, 100.0, 3.0),
+                    (hit, lower)
+                ),
+                step(
+                    (hour, 2, 20),
+                    (Kind::Clear, bid, 100.0, 0.0),
+                    (lower, lower)
+                ),
+                step(
+                    (hour, 3, 20),
+                    (Kind::Clear, bid, 100.0, 0.0),
+                    (lower, lower)
+                ),
+                step(
+                    (hour, 5, 21),
+                    (Kind::Submit, bid, 60.0, 7.0),
+                    (lower, lower)
+                ),
+                step(
+                    (hour, 6, 25),
+                    (Kind::Cancel, ask, 101.0, 4.0),
+                    (lower, wide)
                 ),
             ]
         );
@@ -491,10 +567,58 @@ mod tests {
     }
 
     #[rstest]
+    fn test_hour_after_is_replayed_on_request(dir: TempDir) {
+        store_two_hours(dir.path());
+        store_diffs(dir.path(), 1, &[diff(1, 30, 5, 99.0, NEW(1.0))]);
+
+        let (without, _) = steps(&dir, false);
+        let (with, _) = steps(&dir, true);
+
+        let wide = quote((99.0, 2.0), (102.0, 5.0));
+        let joined = quote((99.0, 3.0), (102.0, 5.0));
+        let ahead = step(
+            (Phase::Ahead, 0, 30),
+            (Kind::Submit, Side::Bid, 99.0, 1.0),
+            (wide, joined),
+        );
+        assert_eq!(without.len(), 8);
+        assert_eq!(with[..8], without);
+        assert_eq!(with[8..], [ahead]);
+    }
+
+    #[rstest]
+    fn test_book_is_the_book_after_the_last_step(dir: TempDir) {
+        store_two_hours(dir.path());
+        let mut stream = HourStream::open(dir.path(), &instrument(), HOUR_MS_15, false)
+            .unwrap()
+            .unwrap();
+        let before_any = stream.book().is_none();
+
+        let first = stream.next_step().unwrap().unwrap();
+
+        let levels: Vec<_> = stream.book().unwrap().levels(Side::Bid).collect();
+        assert!(before_any);
+        assert_eq!(first.row, 1);
+        assert_eq!(
+            levels,
+            [
+                Level {
+                    price: 100.0,
+                    size: 4.0
+                },
+                Level {
+                    price: 99.0,
+                    size: 2.0
+                }
+            ]
+        );
+    }
+
+    #[rstest]
     fn test_depth_is_measured_from_the_best_price_before_the_step(dir: TempDir) {
         store_two_hours(dir.path());
 
-        let (steps, _) = steps(&dir);
+        let (steps, _) = steps(&dir, false);
 
         let depths: Vec<_> = steps.iter().map(Step::depth).collect();
         let expected = [0.0, -1.0, 0.0, 0.0, -1.0, -1.0, 39.0, 0.0];
@@ -515,25 +639,15 @@ mod tests {
             ],
         );
 
-        let (steps, skipped) = steps(&dir);
+        let (steps, skipped) = steps(&dir, false);
 
         let rows: Vec<_> = steps.iter().map(|step| (step.row, step.kind)).collect();
         assert_eq!(rows, [(2, Kind::Submit), (3, Kind::Cancel)]);
-        assert_eq!(
-            steps[0].before,
-            Quote {
-                bid: Some(100.0),
-                ask: None
-            }
-        );
+        assert_eq!(steps[0].before.best(Side::Bid), Some(100.0));
+        assert_eq!(steps[0].before.ask, None);
         assert_eq!(steps[0].depth(), None);
-        assert_eq!(
-            steps[1].after,
-            Quote {
-                bid: None,
-                ask: Some(103.0)
-            }
-        );
+        assert_eq!(steps[1].after.bid, None);
+        assert_eq!(steps[1].after.best(Side::Ask), Some(103.0));
         assert_eq!(steps[1].after.mid(), None);
         assert_eq!(
             skipped,
@@ -555,7 +669,7 @@ mod tests {
         store_diffs(dir.path(), -1, &[diff(-1, 12, 1, 100.0, NEW(1.0))]);
         store_diffs(dir.path(), 0, &[diff(0, 20, 1, 100.0, UPDATE(0.25))]);
 
-        let (steps, skipped) = steps(&dir);
+        let (steps, skipped) = steps(&dir, false);
 
         assert_eq!(steps.len(), 1);
         assert_eq!(
@@ -570,7 +684,7 @@ mod tests {
     fn test_hour_without_any_checkpoint_has_no_step(dir: TempDir) {
         store_diffs(dir.path(), 0, &[diff(0, 20, 1, 100.0, NEW(1.0))]);
 
-        let (steps, skipped) = steps(&dir);
+        let (steps, skipped) = steps(&dir, false);
 
         assert_eq!(steps, []);
         assert_eq!(
@@ -585,9 +699,12 @@ mod tests {
     #[rstest]
     fn test_hour_without_a_diff_file_is_not_opened(dir: TempDir) {
         store_two_hours(dir.path());
+        let next = HOUR_MS_15 + HOUR_MS;
 
-        let next = HourStream::open(dir.path(), &instrument(), HOUR_MS_15 + HOUR_MS).unwrap();
+        let stream = HourStream::open(dir.path(), &instrument(), next, true).unwrap();
 
-        assert!(next.is_none());
+        assert!(stream.is_none());
+        assert!(!HourStream::has_source(dir.path(), &instrument(), next).unwrap());
+        assert!(HourStream::has_source(dir.path(), &instrument(), HOUR_MS_15).unwrap());
     }
 }

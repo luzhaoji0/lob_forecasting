@@ -5,7 +5,7 @@ use lob_forecasting_core::l4_book::Side;
 use crate::{
     error::Error,
     npy::{Column, Dtype, Row},
-    spec::Definition,
+    spec::{Definition, NoParams},
     stream::{Kind, Step},
 };
 
@@ -21,10 +21,7 @@ pub(crate) trait Field {
 /// Returns the field `definition` names.
 pub(crate) fn field(definition: &Definition, tick: f64) -> Result<Box<dyn Field>, Error> {
     let name = definition.name.as_str();
-    if let Some(param) = definition.params.keys().next() {
-        let reason = format!("event field {name} takes no parameter {param}");
-        return Err(Error::InvalidSpec(reason));
-    }
+    let NoParams {} = definition.params_as("event field")?;
     Ok(match name {
         "row" => Box::new(RowNumber),
         "kind" => Box::new(KindCode),
@@ -172,7 +169,7 @@ mod tests {
     use super::*;
     use crate::{
         npy::Records,
-        stream::{Phase, Quote},
+        stream::{self, Phase, Quote},
     };
 
     const NAMES: [&str; 8] = [
@@ -195,11 +192,9 @@ mod tests {
         fields.into_iter().collect()
     }
 
+    /// A quote with one unit of size at each best price.
     const fn quote(bid: f64, ask: f64) -> Quote {
-        Quote {
-            bid: Some(bid),
-            ask: Some(ask),
-        }
+        stream::testing::quote((bid, 1.0), (ask, 1.0))
     }
 
     /// The bytes of the rows `fields` write for `steps`.
@@ -262,10 +257,7 @@ mod tests {
             after,
         };
         let (wide, tight) = (quote(100.0, 102.0), quote(100.0, 101.0));
-        let no_bid = Quote {
-            bid: None,
-            ask: Some(101.0),
-        };
+        let no_bid = Quote { bid: None, ..tight };
         let steps = [
             // An ask inside the spread
             step(7, 1_000, Kind::Submit, Side::Ask, 101.0, 0.25, wide, tight),
@@ -302,7 +294,7 @@ mod tests {
     #[case(json!("queue"), "invalid spec: unknown event field queue")]
     #[case(
         json!({ "name": "depth", "params": { "cap": 500 } }),
-        "invalid spec: event field depth takes no parameter cap"
+        "invalid spec: event field depth: unknown field `cap`, there are no fields"
     )]
     fn test_unknown_field_or_parameter_is_refused(
         #[case] definition: serde_json::Value,

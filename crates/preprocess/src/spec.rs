@@ -2,7 +2,7 @@
 
 use std::{fmt::Write as _, fs, path::Path};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -59,6 +59,20 @@ pub struct Definition {
     /// Parameters by name.
     pub params: Map<String, Value>,
 }
+
+impl Definition {
+    /// Returns the parameters as `T`, a struct with one field per parameter that a `kind`
+    /// (such as "feature") of this name takes.
+    pub(crate) fn params_as<T: DeserializeOwned>(&self, kind: &str) -> Result<T, Error> {
+        serde_json::from_value(Value::Object(self.params.clone()))
+            .map_err(|e| Error::InvalidSpec(format!("{kind} {}: {e}", self.name)))
+    }
+}
+
+/// The parameters of a definition that takes none.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NoParams {}
 
 #[derive(Deserialize)]
 #[serde(

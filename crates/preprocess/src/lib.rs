@@ -6,13 +6,15 @@
 pub mod build;
 pub mod error;
 mod events;
+mod features;
 pub mod npy;
 pub mod spec;
 pub mod store;
 mod stream;
+mod targets;
 
 pub use crate::{
-    build::{HourReport, Outcome, Request, Summary, run},
+    build::{BuildReport, HourReport, Outcome, Request, Summary, run},
     error::Error,
     npy::{Column, Dtype, Records},
     spec::{Build, Category, Definition, Grid, Spec},
