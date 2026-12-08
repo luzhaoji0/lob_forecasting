@@ -30,6 +30,19 @@ lob oxarchive verify --symbol BTC --start 2026-11-10T21:00:00Z --end 2026-11-10T
 `pull` skips partitions that are already stored, so an interrupted run is resumed by repeating
 the command. `--dry-run` lists the partitions without spending credits.
 
+## Preprocessing
+
+`lob preprocess` builds arrays of events, features and targets from the stored L4 diffs,
+checkpoints and trades, under `data/preprocessed/`.
+
+```bash
+lob preprocess all --symbol BTC --tick 1 --max-depth-ticks 20 --stride 5 \
+    --start 2026-11-05 --end 2026-11-12
+lob preprocess targets --symbol BTC --tick 1 --max-depth-ticks 20 --stride 5 \
+    --start 2026-11-05 --end 2026-11-12
+lob preprocess list
+```
+
 ## License
 
 [MIT](LICENSE)

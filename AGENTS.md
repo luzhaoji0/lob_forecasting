@@ -10,15 +10,18 @@ trees) -> models are exported to ONNX and usually quantized for low-latency infe
 
 ```
 Cargo.toml              Rust workspace: shared package fields, dependency versions, lints, profiles
-crates/cli/             lob-forecasting-cli: the `lob` binary (vendor data pulls and verification)
+crates/cli/             lob-forecasting-cli: the `lob` binary (vendor data pulls, verification,
+                        preprocessing)
 crates/core/            lob-forecasting-core: shared Rust library
 crates/oxarchive/       lob-forecasting-oxarchive: 0xArchive REST client, Parquet files, manifests
+crates/preprocess/      lob-forecasting-preprocess: event, feature and target arrays
 crates/pyo3/            lob-forecasting-pyo3: the single PyO3 extension, built as lob_forecasting._lib
 python/pyproject.toml   Python project (uv + maturin); its environment is python/.venv
 python/lob_forecasting/ Python package
 python/tests/           pytest suite
 checkpoints/released/   the only model artifacts that may be committed
 data_manifests/         manifests of the vendor data under $HOME/data
+data/preprocessed/      arrays built by `lob preprocess`; git-ignored
 Makefile                every routine command; run `make help`
 .github/workflows/      CI: the same hooks and tests that run locally
 ```
@@ -81,8 +84,9 @@ Run commands from the repository root through `make`; `make help` lists every ta
 - Vendor data on disk is immutable. Never edit, re-sort, filter or "fix" it in place; anything
   derived is written elsewhere and must be reproducible from the vendor data plus code in this
   repo.
-- Never write market data, caches, run outputs or model checkpoints into the git tree. Do not
-  commit data samples larger than a few kilobytes; test fixtures are small and hand-checked.
+- Never write market data, caches, run outputs or model checkpoints into the git tree, except the
+  arrays that `lob preprocess` builds under the git-ignored `data/preprocessed/`. Do not commit data
+  samples larger than a few kilobytes; test fixtures are small and hand-checked.
 - Do not run large data pulls unless explicitly asked. Vendor APIs are metered in credits and
   money. Small pulls for debugging (minutes of data, not days) are fine; state the expected cost
   before anything larger and wait for a go-ahead.
@@ -152,6 +156,15 @@ Documentation, comments, READMEs and this file are terse, factual and impersonal
   trailing period unless it ends with a URL. A multi-line comment is written as full sentences
   and ends with a period. Use American English.
 - A `TODO:` states what is missing and why it is acceptable for now.
+
+## Named values
+
+- Write a literal where the name beside it says what it is: a struct field, a function
+  argument, a well-known protocol value such as an HTTP status, a test input.
+- Give a named constant to a number that stands in logic with nothing to name it, or that is
+  needed in more than one place: a limit, a timeout, a tolerance, a buffer size.
+- Put the unit in the name of a constant (`_MS`, `_BYTES`, `_TICKS`) or in its type. Place it
+  at the top of its module, or next to its only user.
 
 ## Rust conventions
 

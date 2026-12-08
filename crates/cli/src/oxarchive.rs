@@ -1,20 +1,19 @@
 //! `lob oxarchive`: account usage, data pulls and verification.
 
 use std::{
-    env,
+    ops::Range,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use std::ops::Range;
-
 use anyhow::{Context, bail};
-use chrono::{DateTime, NaiveDate, NaiveTime};
 use clap::{Args, Subcommand, ValueEnum};
 use lob_forecasting_oxarchive::{
     Budget, Client, Credential, Dataset, Entry, Instrument, Plan, Store, pull,
     verify::{self, CheckpointStatus, FileStatus},
 };
+
+use crate::{data_root, parse_time_ms};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -87,10 +86,7 @@ struct Target {
 
 impl TargetArgs {
     fn resolve(self) -> anyhow::Result<Target> {
-        let data_root = match self.data_root {
-            Some(data_root) => data_root,
-            None => PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join("data"),
-        };
+        let data_root = data_root(self.data_root)?;
         let datasets = if self.datasets.is_empty() {
             Dataset::ALL.to_vec()
         } else {
@@ -284,16 +280,6 @@ impl Totals {
     }
 }
 
-fn parse_time_ms(value: &str) -> Result<i64, String> {
-    if let Ok(time) = DateTime::parse_from_rfc3339(value) {
-        return Ok(time.timestamp_millis());
-    }
-    value
-        .parse::<NaiveDate>()
-        .map(|date| date.and_time(NaiveTime::MIN).and_utc().timestamp_millis())
-        .map_err(|_| "expected RFC 3339 such as 2026-11-10T15:00:00Z, or YYYY-MM-DD".to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -310,24 +296,8 @@ mod tests {
     fn pull_args(extra: &[&str]) -> PullArgs {
         match parse(extra).unwrap().command {
             crate::Command::Oxarchive(Command::Pull(args)) => args,
-            crate::Command::Oxarchive(other) => panic!("parsed as {other:?}"),
+            other => panic!("parsed as {other:?}"),
         }
-    }
-
-    #[rstest]
-    #[case("2026-11-10T15:00:00Z", 1_794_322_800_000)]
-    #[case("2026-11-10T16:00:00.250+01:00", 1_794_322_800_250)]
-    #[case("2026-11-10", 1_794_268_800_000)]
-    fn test_time_is_parsed_as_utc_milliseconds(#[case] value: &str, #[case] expected: i64) {
-        assert_eq!(parse_time_ms(value), Ok(expected));
-    }
-
-    #[rstest]
-    #[case("2026-11-10 15:00")]
-    #[case("1794322800000")]
-    #[case("")]
-    fn test_other_time_formats_are_rejected(#[case] value: &str) {
-        assert!(parse_time_ms(value).is_err());
     }
 
     #[rstest]

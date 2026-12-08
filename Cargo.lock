@@ -610,7 +610,9 @@ dependencies = [
  "clap",
  "dotenvy",
  "lob-forecasting-oxarchive",
+ "lob-forecasting-preprocess",
  "rstest",
+ "tempfile",
 ]
 
 [[package]]

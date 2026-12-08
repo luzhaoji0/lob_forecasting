@@ -16,6 +16,7 @@ publish = false
 # Internal crates
 lob-forecasting-core = { path = "crates/core" }
 lob-forecasting-oxarchive = { path = "crates/oxarchive" }
+lob-forecasting-preprocess = { path = "crates/preprocess" }
 
 # Third-party crates
 anyhow = "1.0.105"
