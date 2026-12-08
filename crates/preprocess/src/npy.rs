@@ -28,8 +28,6 @@ pub enum Dtype {
     U8,
     /// Signed 8-bit integer.
     I8,
-    /// Unsigned 32-bit integer.
-    U32,
     /// 32-bit float.
     F32,
 }
@@ -40,7 +38,6 @@ impl Dtype {
         match self {
             Self::U8 => "|u1",
             Self::I8 => "|i1",
-            Self::U32 => "<u4",
             Self::F32 => "<f4",
         }
     }
@@ -196,15 +193,6 @@ impl Row<'_> {
         self.put(Dtype::I8, &value.to_le_bytes());
     }
 
-    /// Writes the next value, of a `u32` column.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the next column is not `u32`, or the row is already full.
-    pub fn u32(&mut self, value: u32) {
-        self.put(Dtype::U32, &value.to_le_bytes());
-    }
-
     /// Writes the next value, of an `f32` column.
     ///
     /// # Panics
@@ -234,7 +222,6 @@ mod tests {
 
     fn mixed() -> Records {
         Records::new(&[
-            Column::new("row", Dtype::U32),
             Column::new("kind", Dtype::U8),
             Column::new("side", Dtype::I8),
             Column::new("size", Dtype::F32),
@@ -252,13 +239,11 @@ mod tests {
     fn test_file_holds_header_then_packed_little_endian_rows() {
         let mut records = mixed();
         records.push(|row| {
-            row.u32(258);
             row.u8(2);
             row.i8(-1);
             row.f32(0.5);
         });
         records.push(|row| {
-            row.u32(u32::MAX);
             row.u8(0);
             row.i8(1);
             row.f32(-2.0);
@@ -266,14 +251,14 @@ mod tests {
 
         let file = file(&records);
 
-        let dictionary = "{'descr': [('row', '<u4'), ('kind', '|u1'), ('side', '|i1'), \
-                          ('size', '<f4')], 'fortran_order': False, 'shape': (2,), }";
-        let mut expected = b"\x93NUMPY\x01\x00\xb6\x00".to_vec();
+        let dictionary = "{'descr': [('kind', '|u1'), ('side', '|i1'), ('size', '<f4')], \
+                          'fortran_order': False, 'shape': (2,), }";
+        let mut expected = b"\x93NUMPY\x01\x00\x76\x00".to_vec();
         expected.extend_from_slice(dictionary.as_bytes());
-        expected.extend_from_slice(" ".repeat(182 - 1 - dictionary.len()).as_bytes());
+        expected.extend_from_slice(" ".repeat(118 - 1 - dictionary.len()).as_bytes());
         expected.push(b'\n');
-        expected.extend_from_slice(&[0x02, 0x01, 0x00, 0x00, 0x02, 0xff, 0x00, 0x00, 0x00, 0x3f]);
-        expected.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc0]);
+        expected.extend_from_slice(&[0x02, 0xff, 0x00, 0x00, 0x00, 0x3f]);
+        expected.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0xc0]);
         assert_eq!(file, expected);
         assert_eq!(records.rows(), 2);
     }
@@ -283,7 +268,6 @@ mod tests {
         let mut records = mixed();
         let empty = file(&records);
         records.push(|row| {
-            row.u32(1);
             row.u8(1);
             row.i8(1);
             row.f32(1.0);
@@ -348,28 +332,27 @@ mod tests {
     }
 
     #[rstest]
-    #[should_panic(expected = "column 1 is Some(U8), not F32")]
+    #[should_panic(expected = "column 1 is Some(I8), not F32")]
     fn test_value_of_another_type_panics() {
         mixed().push(|row| {
-            row.u32(1);
+            row.u8(1);
             row.f32(1.0);
         });
     }
 
     #[rstest]
-    #[should_panic(expected = "row has 2 values for 4 columns")]
+    #[should_panic(expected = "row has 2 values for 3 columns")]
     fn test_short_row_panics() {
         mixed().push(|row| {
-            row.u32(1);
             row.u8(1);
+            row.i8(1);
         });
     }
 
     #[rstest]
-    #[should_panic(expected = "column 4 is None, not U8")]
+    #[should_panic(expected = "column 3 is None, not U8")]
     fn test_value_past_the_last_column_panics() {
         mixed().push(|row| {
-            row.u32(1);
             row.u8(1);
             row.i8(1);
             row.f32(1.0);
@@ -379,11 +362,11 @@ mod tests {
 
     #[rstest]
     fn test_dtypes_are_named_in_lowercase() {
-        let names: Vec<String> = [Dtype::U8, Dtype::I8, Dtype::U32, Dtype::F32]
+        let names: Vec<String> = [Dtype::U8, Dtype::I8, Dtype::F32]
             .iter()
             .map(|dtype| serde_json::to_string(dtype).unwrap())
             .collect();
 
-        assert_eq!(names, ["\"u8\"", "\"i8\"", "\"u32\"", "\"f32\""]);
+        assert_eq!(names, ["\"u8\"", "\"i8\"", "\"f32\""]);
     }
 }

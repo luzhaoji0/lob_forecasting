@@ -21,7 +21,6 @@ pub(crate) trait Field {
 /// price increment is `tick`.
 pub(crate) fn fields(tick: f64) -> Vec<Box<dyn Field>> {
     vec![
-        Box::new(RowNumber),
         Box::new(KindCode),
         Box::new(SideSign),
         Box::new(Depth { tick }),
@@ -32,49 +31,19 @@ pub(crate) fn fields(tick: f64) -> Vec<Box<dyn Field>> {
     ]
 }
 
-/// Row of the event in the L4 diff file of its hour, from 0.
-struct RowNumber;
-
-impl Field for RowNumber {
-    fn definition(&self) -> Definition {
-        Definition::new("row", Dtype::U32)
-    }
-
-    fn write(&mut self, step: &Step, row: &mut Row<'_>) {
-        row.u32(step.row);
-    }
-}
-
-/// What the event did to its order: submitted it, canceled it, filled it in part or in full,
-/// or removed it after its last fill.
+/// What the event did to its order: `submit` when the order joined the book, `cancel` when
+/// size left the book without a trade, canceled by the owner or lowered or canceled by the
+/// venue, and `fill` when a trade took the size from the order.
 struct KindCode;
-
-impl KindCode {
-    /// Returns the code of `kind` in an events array.
-    const fn code(kind: Kind) -> u8 {
-        match kind {
-            Kind::Submit => 0,
-            Kind::Cancel => 1,
-            Kind::Execute => 2,
-            Kind::Clear => 3,
-        }
-    }
-}
 
 impl Field for KindCode {
     fn definition(&self) -> Definition {
-        let values = [
-            ("submit", Kind::Submit),
-            ("cancel", Kind::Cancel),
-            ("execute", Kind::Execute),
-            ("clear", Kind::Clear),
-        ];
-        Definition::new("kind", Dtype::U8)
-            .values(values.map(|(name, kind)| (name, i64::from(Self::code(kind)))))
+        let values = Kind::ALL.map(|kind| (kind.name(), i64::from(kind.code())));
+        Definition::new("kind", Dtype::U8).values(values)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
-        row.u8(Self::code(step.kind));
+        row.u8(step.kind.code());
     }
 }
 
@@ -104,7 +73,7 @@ impl Field for SideSign {
 }
 
 /// Ticks from the best price of the order's side before the event to the order's price; 0 at
-/// the best price or better.
+/// the best price or better, or when the side had no open order.
 struct Depth {
     tick: f64,
 }
@@ -120,8 +89,7 @@ impl Field for Depth {
     }
 }
 
-/// Size submitted, canceled or filled, in units of the instrument; 0 for an order removed
-/// after its last fill.
+/// Size submitted, canceled or filled, in units of the instrument.
 struct Size;
 
 impl Field for Size {
@@ -166,8 +134,8 @@ impl Field for MidChange {
     }
 }
 
-/// 1 when the order's price is the best price its side had before the event, or better; else
-/// 0.
+/// 1 when the order's price is the best price its side had before the event, or better, or
+/// its side had no open order; else 0.
 struct AtBest;
 
 impl Field for AtBest {
@@ -191,6 +159,12 @@ mod tests {
         stream::{self, Phase, Quote},
     };
 
+    const SUBMIT: u8 = Kind::Submit.code();
+    const CANCEL: u8 = Kind::Cancel.code();
+    const FILL: u8 = Kind::Fill.code();
+    const BID: i8 = SideSign::code(Side::Bid);
+    const ASK: i8 = SideSign::code(Side::Ask);
+
     fn columns(fields: &[Box<dyn Field>]) -> Vec<Column> {
         let definitions = fields.iter().map(|field| field.definition());
         definitions.map(|definition| definition.column).collect()
@@ -210,17 +184,16 @@ mod tests {
         }
         let mut file = Vec::new();
         records.write_to(&mut file).unwrap();
-        file.split_off(file.len() - steps.len() * 23)
+        file.split_off(file.len() - steps.len() * 19)
     }
 
-    fn row(values: (u32, u8, i8, f32, f32, f32, f32, u8)) -> Vec<u8> {
-        let mut bytes = values.0.to_le_bytes().to_vec();
-        bytes.push(values.1);
-        bytes.extend_from_slice(&values.2.to_le_bytes());
-        for value in [values.3, values.4, values.5, values.6] {
+    fn row(values: (u8, i8, f32, f32, f32, f32, u8)) -> Vec<u8> {
+        let mut bytes = vec![values.0];
+        bytes.extend_from_slice(&values.1.to_le_bytes());
+        for value in [values.2, values.3, values.4, values.5] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        bytes.push(values.7);
+        bytes.push(values.6);
         bytes
     }
 
@@ -232,7 +205,6 @@ mod tests {
             .collect();
 
         let expected = [
-            ("row", Dtype::U32),
             ("kind", Dtype::U8),
             ("side", Dtype::I8),
             ("depth", Dtype::F32),
@@ -256,17 +228,15 @@ mod tests {
                 .to_owned()
         };
 
-        let kinds = r#""values": { "submit": 0, "cancel": 1, "execute": 2, "clear": 3 }"#;
-        assert!(text("kind").contains(kinds));
+        assert!(text("kind").contains(r#""values": { "submit": 0, "cancel": 1, "fill": 2 }"#));
         assert!(text("side").contains(r#""values": { "bid": 1, "ask": -1 }"#));
         assert!(!text("depth").contains("values"));
     }
 
     #[rstest]
     fn test_fields_of_a_sequence_of_events() {
-        let step = |row, ts_ms, kind, side, price, size, before, after| Step {
+        let step = |ts_ms, kind, side, price, size, before, after| Step {
             phase: Phase::Hour,
-            row,
             ts_ms,
             kind,
             side,
@@ -279,32 +249,21 @@ mod tests {
         let no_bid = Quote { bid: None, ..tight };
         let steps = [
             // An ask inside the spread
-            step(7, 1_000, Kind::Submit, Side::Ask, 101.0, 0.25, wide, tight),
+            step(1_000, Kind::Submit, Side::Ask, 101.0, 0.25, wide, tight),
             // A fill of the whole best bid, in the same block
-            step(
-                8,
-                1_000,
-                Kind::Execute,
-                Side::Bid,
-                100.0,
-                1.5,
-                tight,
-                no_bid,
-            ),
-            step(9, 1_000, Kind::Clear, Side::Bid, 100.0, 0.0, no_bid, no_bid),
+            step(1_000, Kind::Fill, Side::Bid, 100.0, 1.5, tight, no_bid),
             // A bid three ticks behind the best, 70 ms later
-            step(12, 1_070, Kind::Submit, Side::Bid, 98.5, 2.0, tight, tight),
-            step(13, 1_075, Kind::Cancel, Side::Ask, 101.0, 0.25, tight, wide),
+            step(1_070, Kind::Submit, Side::Bid, 98.5, 2.0, tight, tight),
+            step(1_075, Kind::Cancel, Side::Ask, 101.0, 0.25, tight, wide),
         ];
 
         let written = rows(&steps);
 
         let expected = [
-            (7, 0, -1, 0.0, 0.25, f32::NAN, -0.5, 1),
-            (8, 2, 1, 0.0, 1.5, 0.0, f32::NAN, 1),
-            (9, 3, 1, 0.0, 0.0, 0.0, f32::NAN, 1),
-            (12, 0, 1, 3.0, 2.0, 70.0, 0.0, 0),
-            (13, 1, -1, 0.0, 0.25, 5.0, 0.5, 1),
+            (SUBMIT, ASK, 0.0, 0.25, f32::NAN, -0.5, 1),
+            (FILL, BID, 0.0, 1.5, 0.0, f32::NAN, 1),
+            (SUBMIT, BID, 3.0, 2.0, 70.0, 0.0, 0),
+            (CANCEL, ASK, 0.0, 0.25, 5.0, 0.5, 1),
         ];
         assert_eq!(written, expected.map(row).concat());
     }

@@ -20,8 +20,7 @@ impl Path {
     /// Appends the point of `step` and returns its position.
     pub(crate) fn push(&mut self, step: &Step) -> usize {
         let fills = self.fills.last().copied().unwrap_or(0);
-        self.fills
-            .push(fills + u32::from(step.kind == Kind::Execute));
+        self.fills.push(fills + u32::from(step.kind == Kind::Fill));
         self.mid.push(step.after.mid().unwrap_or(f64::NAN));
         self.mid.len() - 1
     }
@@ -92,7 +91,6 @@ mod tests {
             );
             let step = Step {
                 phase: Phase::Hour,
-                row: 0,
                 ts_ms: 0,
                 kind: *kind,
                 side: Side::Bid,
@@ -117,10 +115,10 @@ mod tests {
     ) {
         let path = path(&[
             (Kind::Submit, Some(100.0)),
-            (Kind::Execute, Some(100.5)),
+            (Kind::Fill, Some(100.5)),
             (Kind::Cancel, Some(100.5)),
-            (Kind::Execute, Some(101.0)),
-            (Kind::Execute, Some(99.0)),
+            (Kind::Fill, Some(101.0)),
+            (Kind::Fill, Some(99.0)),
         ]);
         let target = MidChangeOverFills::new(horizon);
 
@@ -133,8 +131,8 @@ mod tests {
     fn test_mid_change_is_nan_while_a_side_is_empty_at_either_end() {
         let path = path(&[
             (Kind::Submit, None),
-            (Kind::Execute, Some(100.0)),
-            (Kind::Execute, None),
+            (Kind::Fill, Some(100.0)),
+            (Kind::Fill, None),
         ]);
         let target = MidChangeOverFills::new(1);
 

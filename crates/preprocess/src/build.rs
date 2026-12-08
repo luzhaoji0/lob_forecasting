@@ -68,7 +68,7 @@ pub enum Outcome {
     },
     /// The array was there already and was left as it is.
     Exists,
-    /// The hour has no diff file.
+    /// The hour has no diff file or no trades file.
     NoSource,
 }
 
@@ -116,11 +116,11 @@ struct Plan {
 ///
 /// Each hour is replayed on its own, after the hour before it, from the first stored checkpoint
 /// found; all categories of the hour come from that one replay. An hour without its diff file
-/// is not built in any category, and a window in which no hour has one creates no build
-/// directory. Features and targets have one row per grid point: row `i` follows recorded event
-/// `stride * (i + 1) - 1` of the hour. Targets continue the replay into the hour after until
-/// each can be computed; one the stored data does not reach is NaN. `on_hour` is called for
-/// each category as an hour completes, from the thread that built it.
+/// or its trades file is not built in any category, and a window in which no hour has both
+/// files creates no build directory. Features and targets have one row per grid point: row `i`
+/// follows recorded event `stride * (i + 1) - 1` of the hour. Targets continue the replay into
+/// the hour after until each can be computed; one the stored data does not reach is NaN.
+/// `on_hour` is called for each category as an hour completes, from the thread that built it.
 ///
 /// # Errors
 ///
@@ -317,7 +317,7 @@ fn build_hour(request: &Request<'_>, plans: &[Plan], start_ms: i64) -> Result<Ve
         }
         if let Some(targets) = &mut targets
             && step.phase != Phase::Warmup
-            && (is_recorded || step.kind == Kind::Execute)
+            && (is_recorded || step.kind == Kind::Fill)
         {
             targets.follow(&step, is_grid_point);
             if step.phase == Phase::Ahead {
@@ -508,15 +508,21 @@ mod tests {
     use crate::{
         config::testing::grid,
         stream::testing::{
-            HOUR_MS_15, NEW, REMOVE, UPDATE, diff, instrument, order, store_checkpoint,
-            store_diffs, store_two_hours,
+            HOUR_MS_15, NEW, REMOVE, UPDATE, diff, fill, instrument, order, store_checkpoint,
+            store_diffs, store_trades, store_two_hours, two_hours_fills,
         },
     };
 
     const EVENTS: &[Category] = &[Category::Events];
     const FILE: &str = "2026-11-10/15.npy";
 
-    type Event = (u32, u8, i8, f32, f32, f32, f32, u8);
+    const SUBMIT: u8 = Kind::Submit.code();
+    const CANCEL: u8 = Kind::Cancel.code();
+    const FILL: u8 = Kind::Fill.code();
+    const BID: i8 = 1;
+    const ASK: i8 = -1;
+
+    type Event = (u8, i8, f32, f32, f32, f32, u8);
 
     #[fixture]
     fn dir() -> TempDir {
@@ -581,15 +587,18 @@ mod tests {
 
     /// Stores the hour after [`store_two_hours`]: an ask at 103, then ten fills of 0.5 of the
     /// best ask, 5 at 102, one per block from 31 to 40. The tenth empties it, which moves the
-    /// mid price from 100.5 to 101.
+    /// mid price from 100.5 to 101. The trades file gains those fills.
     fn store_hour_after(root: &Path) {
         let mut diffs = vec![diff(1, 30, 53, -103.0, NEW(1.0))];
+        let mut fills = two_hours_fills();
         for nth in 1..=10 {
             let left = 5.0 - 0.5 * f64::from(nth);
             diffs.push(diff(1, 30 + nth, 51, -102.0, UPDATE(left)));
+            fills.push(fill(1, 30 + nth, 51, 0.5));
         }
         diffs.push(diff(1, 40, 51, -102.0, REMOVE));
         store_diffs(root, 1, &diffs);
+        store_trades(root, &fills);
     }
 
     /// The content of an events file that holds `events`.
@@ -597,13 +606,12 @@ mod tests {
         let mut records = Records::new(&columns(Category::Events)).unwrap();
         for event in events {
             records.push(|row| {
-                row.u32(event.0);
-                row.u8(event.1);
-                row.i8(event.2);
-                for value in [event.3, event.4, event.5, event.6] {
+                row.u8(event.0);
+                row.i8(event.1);
+                for value in [event.2, event.3, event.4, event.5] {
                     row.f32(value);
                 }
-                row.u8(event.7);
+                row.u8(event.6);
             });
         }
         let mut file = Vec::new();
@@ -666,17 +674,15 @@ mod tests {
         assert_eq!(
             summary.hours,
             [
-                report(0, Category::Events, built(5, 0, 1)),
+                report(0, Category::Events, built(3, 0, 1)),
                 report(1, Category::Events, Outcome::NoSource)
             ]
         );
         let expected = [
             // 3 600 008 ms after the last event of the hour before
-            (0, 2, 1, 0.0, 1.0, 3_600_008.0, 0.0, 1),
-            (1, 2, 1, 0.0, 3.0, 0.0, -0.5, 1),
-            (2, 3, 1, 0.0, 0.0, 0.0, 0.0, 1),
-            (3, 3, 1, 0.0, 0.0, 0.0, 0.0, 1),
-            (6, 1, -1, 0.0, 4.0, 5.0, 0.5, 1),
+            (FILL, BID, 0.0, 1.0, 3_600_008.0, 0.0, 1),
+            (FILL, BID, 0.0, 3.0, 0.0, -0.5, 1),
+            (CANCEL, ASK, 0.0, 4.0, 5.0, 0.5, 1),
         ];
         assert_eq!(written(&summary, Category::Events), events_file(&expected));
         assert!(!summary.builds[0].dir.join("2026-11-10/16.npy").exists());
@@ -693,20 +699,18 @@ mod tests {
 
         assert_eq!(
             at_limit.hours,
-            [report(0, Category::Events, built(6, 0, 1))]
+            [report(0, Category::Events, built(4, 0, 1))]
         );
         let expected = [
-            (0, 2, 1, 0.0, 1.0, 3_600_008.0, 0.0, 1),
-            (1, 2, 1, 0.0, 3.0, 0.0, -0.5, 1),
-            (2, 3, 1, 0.0, 0.0, 0.0, 0.0, 1),
-            (3, 3, 1, 0.0, 0.0, 0.0, 0.0, 1),
-            (5, 0, 1, 39.0, 7.0, 1.0, 0.0, 0),
-            (6, 1, -1, 0.0, 4.0, 4.0, 0.5, 1),
+            (FILL, BID, 0.0, 1.0, 3_600_008.0, 0.0, 1),
+            (FILL, BID, 0.0, 3.0, 0.0, -0.5, 1),
+            (SUBMIT, BID, 39.0, 7.0, 1.0, 0.0, 0),
+            (CANCEL, ASK, 0.0, 4.0, 4.0, 0.5, 1),
         ];
         assert_eq!(written(&at_limit, Category::Events), events_file(&expected));
         assert_eq!(
             past_limit.hours,
-            [report(0, Category::Events, built(5, 0, 1))]
+            [report(0, Category::Events, built(3, 0, 1))]
         );
     }
 
@@ -720,31 +724,29 @@ mod tests {
         assert_eq!(
             summary.hours,
             [
-                report(0, Category::Events, built(5, 0, 1)),
-                report(0, Category::Features, built(2, 0, 1)),
-                report(0, Category::Targets, built(2, 0, 1)),
+                report(0, Category::Events, built(3, 0, 1)),
+                report(0, Category::Features, built(1, 0, 1)),
+                report(0, Category::Targets, built(1, 0, 1)),
             ]
         );
         let categories: Vec<_> = summary.builds.iter().map(|build| build.category).collect();
         assert_eq!(categories, Category::ALL);
 
-        // Grid points follow recorded events 1 and 3 of the hour: the fill that empties the
-        // best bid at 100, and the removal of the second order filled there. Both leave bids
-        // 2 @ 99 and asks 4 @ 101, 5 @ 102. The windows of the other five features are not
-        // full.
+        // The grid point follows recorded event 1 of the hour, the fill that empties the best
+        // bid at 100. It leaves bids 2 @ 99 and asks 4 @ 101, 5 @ 102.
+        // The windows of the other five features are not full.
         let nan = f32::NAN;
-        let row: &[f32] = &[2.0, -2.0 / 6.0, -7.0 / 11.0, nan, nan, nan, nan, nan];
-        let features = [row, row];
+        let features: [&[f32]; 1] = [&[2.0, -2.0 / 6.0, -7.0 / 11.0, nan, nan, nan, nan, nan]];
         assert_eq!(
             written(&summary, Category::Features),
             floats_file(Category::Features, &features)
         );
 
-        // The tenth fill after both is the last of the hour after, where the mid price becomes
+        // The tenth fill after it is the last of the hour after, where the mid price becomes
         // 101 from 100.
         assert_eq!(
             written(&summary, Category::Targets),
-            floats_file(Category::Targets, &[&[1.0], &[1.0]])
+            floats_file(Category::Targets, &[&[1.0]])
         );
     }
 
@@ -755,10 +757,10 @@ mod tests {
 
         let summary = build(&dir, grid(20, 1), &[Category::Targets], 0..1, false).unwrap();
 
-        // Mid after each recorded event: 100.5, 100, 100, 100, 100.5; the first two are fills.
-        // The tenth fill after the first event is the ninth of the hour after, which leaves the
-        // mid at 100.5; the tenth fill after the others is the last, which moves it to 101.
-        let expected: [&[f32]; 5] = [&[0.0], &[1.0], &[1.0], &[1.0], &[0.5]];
+        // Mid after each recorded event: 100.5, 100, 100.5; the first two are fills. The tenth
+        // fill after the first event is the ninth of the hour after, which leaves the mid at
+        // 100.5; the tenth fill after the other two is the last, which moves it to 101.
+        let expected: [&[f32]; 3] = [&[0.0], &[1.0], &[0.5]];
         assert_eq!(
             written(&summary, Category::Targets),
             floats_file(Category::Targets, &expected)
@@ -774,10 +776,10 @@ mod tests {
         // The hour after is not stored, and no event has ten fills after it
         assert_eq!(
             summary.hours,
-            [report(0, Category::Targets, built(5, 0, 1))]
+            [report(0, Category::Targets, built(3, 0, 1))]
         );
         let nan = f32::NAN;
-        let expected: [&[f32]; 5] = [&[nan], &[nan], &[nan], &[nan], &[nan]];
+        let expected: [&[f32]; 3] = [&[nan], &[nan], &[nan]];
         assert_eq!(
             written(&summary, Category::Targets),
             floats_file(Category::Targets, &expected)
@@ -815,7 +817,7 @@ mod tests {
 
         assert_eq!(again.hours, [report(0, Category::Events, Outcome::Exists)]);
         assert_eq!(kept, b"edited");
-        assert_eq!(forced.hours, [report(0, Category::Events, built(5, 0, 1))]);
+        assert_eq!(forced.hours, [report(0, Category::Events, built(3, 0, 1))]);
         assert_eq!(fs::read(&path).unwrap(), built_file);
     }
 
@@ -844,7 +846,7 @@ mod tests {
 
         let expected = [
             (-1, built(2, 1, 0)),
-            (0, built(5, 0, 1)),
+            (0, built(3, 0, 1)),
             // Neither hour 1 nor hour 0 has a checkpoint
             (1, built(0, 1, 0)),
             (2, Outcome::NoSource),
@@ -855,6 +857,32 @@ mod tests {
         let mut seen = seen.into_inner().unwrap();
         seen.sort_by_key(|report| report.start_ms);
         assert_eq!(seen, expected);
+    }
+
+    #[rstest]
+    fn test_hour_without_a_trades_file_is_skipped_in_every_category(dir: TempDir) {
+        // Hour 8 is the last hour of the day of the trades file, hour 9 the first of the next
+        const LAST_OF_DAY: i64 = 8;
+        store_trades(dir.path(), &[]);
+        for hour in [LAST_OF_DAY, LAST_OF_DAY + 1] {
+            let orders = [order(1, 100.0, 1.0), order(51, -102.0, 1.0)];
+            store_checkpoint(dir.path(), hour, 10, &orders);
+            store_diffs(dir.path(), hour, &[diff(hour, 20, 2, 99.0, NEW(1.0))]);
+        }
+        let hours = LAST_OF_DAY..LAST_OF_DAY + 2;
+
+        let summary = build(&dir, grid(20, 1), &Category::ALL, hours, false).unwrap();
+
+        let expected = [
+            (LAST_OF_DAY, built(1, 0, 0)),
+            (LAST_OF_DAY + 1, Outcome::NoSource),
+        ]
+        .map(|(hour, outcome)| Category::ALL.map(|category| report(hour, category, outcome)));
+        assert_eq!(summary.hours, expected.concat());
+        for build in &summary.builds {
+            assert!(build.dir.join("2026-11-10/23.npy").is_file());
+            assert!(!build.dir.join("2026-11-11").exists());
+        }
     }
 
     #[rstest]
@@ -934,9 +962,9 @@ mod tests {
         assert_eq!(
             summary.hours,
             [
-                report(0, Category::Events, built(5, 0, 1)),
-                report(0, Category::Features, built(2, 0, 1)),
-                report(0, Category::Targets, built(2, 0, 1)),
+                report(0, Category::Events, built(3, 0, 1)),
+                report(0, Category::Features, built(1, 0, 1)),
+                report(0, Category::Targets, built(1, 0, 1)),
             ]
         );
         let names = |category| -> Vec<String> {
@@ -946,7 +974,6 @@ mod tests {
         assert_eq!(
             names(Category::Events),
             [
-                "row",
                 "kind",
                 "side",
                 "depth",

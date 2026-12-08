@@ -242,7 +242,7 @@ impl Feature for TradeImbalance {
     }
 
     fn observe(&mut self, step: &Step) {
-        let filled = if step.kind == Kind::Execute {
+        let filled = if step.kind == Kind::Fill {
             step.size
         } else {
             0.0
@@ -387,7 +387,6 @@ mod tests {
     fn step(ts_ms: i64, kind: Kind, side: Side, size: f64, before: Quote, after: Quote) -> Step {
         Step {
             phase: Phase::Hour,
-            row: 0,
             ts_ms,
             kind,
             side,
@@ -589,12 +588,12 @@ mod tests {
         let steps = [
             // An ask inside the spread, then two fills of the best bid, the second in full
             step(1_000, Kind::Submit, Side::Ask, 2.0, wide, tight),
-            step(1_070, Kind::Execute, Side::Bid, 3.0, tight, hit),
-            step(1_070, Kind::Execute, Side::Bid, 1.0, hit, lower),
+            step(1_070, Kind::Fill, Side::Bid, 3.0, tight, hit),
+            step(1_070, Kind::Fill, Side::Bid, 1.0, hit, lower),
             // A buyer takes half of the best ask
             step(
                 1_300,
-                Kind::Execute,
+                Kind::Fill,
                 Side::Ask,
                 1.0,
                 lower,
