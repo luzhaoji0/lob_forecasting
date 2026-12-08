@@ -50,11 +50,11 @@ impl Side {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffType {
-    /// The order joined the book.
+    /// The order starts resting in the book.
     New,
-    /// The resting size changed.
+    /// The resting size is lowered: by a fill, or by the venue on a reduce-only order.
     Update,
-    /// The order left the book, filled or canceled.
+    /// The order leaves the book: after its last fill, or canceled with size remaining.
     Remove,
 }
 

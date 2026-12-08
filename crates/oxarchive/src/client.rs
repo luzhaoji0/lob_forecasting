@@ -1,6 +1,6 @@
 //! Blocking client for the 0xArchive REST API.
 
-use std::{fmt::Write as _, thread, time::Duration};
+use std::{fmt::Write as _, ops::Range, thread, time::Duration};
 
 use serde::Deserialize;
 
@@ -21,6 +21,21 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 // A full L4 checkpoint is about 12 MiB of JSON and a full page of trades about 24 MiB
 const MAX_BODY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// HTTP status codes of a response that carries what was asked for.
+const SUCCESS_STATUSES: Range<u16> = 200..300;
+
+/// HTTP status code of a request refused by a rate limit or a spent credit allowance.
+const TOO_MANY_REQUESTS_STATUS: u16 = 429;
+
+/// HTTP status codes of a failure on the server's side.
+const SERVER_ERROR_STATUSES: Range<u16> = 500..600;
+
+/// Characters of an error body that is not the API's JSON kept in the error message.
+const UNRECOGNIZED_BODY_CHARS: usize = 200;
+
+/// Doublings after which the delay between attempts no longer grows.
+const MAX_BACKOFF_DOUBLINGS: u32 = 16;
 
 /// An HTTP response with its body fully read.
 #[derive(Clone, Debug)]
@@ -128,7 +143,7 @@ impl Default for RetryPolicy {
 
 impl RetryPolicy {
     fn backoff(&self, attempt: u32) -> Duration {
-        let doublings = attempt.saturating_sub(1).min(16);
+        let doublings = attempt.saturating_sub(1).min(MAX_BACKOFF_DOUBLINGS);
         self.base_delay
             .saturating_mul(1 << doublings)
             .min(self.max_delay)
@@ -327,7 +342,7 @@ impl<T: Transport> Client<T> {
         let mut attempt = 1;
         loop {
             let (error, wait) = match self.transport.get(&url, &headers) {
-                Ok(response) if (200..300).contains(&response.status) => return Ok(response),
+                Ok(response) if SUCCESS_STATUSES.contains(&response.status) => return Ok(response),
                 Ok(response) => match classify(&response) {
                     Failure::Fatal(e) => return Err(e),
                     Failure::Retryable(e, wait) => (e, wait),
@@ -384,7 +399,7 @@ fn classify(response: &HttpResponse) -> Failure {
         error_code: "unrecognized_body".to_owned(),
         error: String::from_utf8_lossy(&response.body)
             .chars()
-            .take(200)
+            .take(UNRECOGNIZED_BODY_CHARS)
             .collect(),
         ..ErrorBody::default()
     });
@@ -397,7 +412,7 @@ fn classify(response: &HttpResponse) -> Failure {
         body.request_id
     };
 
-    if status == 429 && body.error_code == "insufficient_credits" {
+    if status == TOO_MANY_REQUESTS_STATUS && body.error_code == "insufficient_credits" {
         return Failure::Fatal(Error::InsufficientCredits {
             used: body.credits_used,
             limit: body.credits_limit,
@@ -414,10 +429,12 @@ fn classify(response: &HttpResponse) -> Failure {
     let header_wait = response
         .header("retry-after")
         .and_then(|value| value.parse::<f64>().ok());
-    match status {
-        429 => Failure::Retryable(error, seconds(body.retry_after.or(header_wait))),
-        500..=599 => Failure::Retryable(error, seconds(header_wait)),
-        _ => Failure::Fatal(error),
+    if status == TOO_MANY_REQUESTS_STATUS {
+        Failure::Retryable(error, seconds(body.retry_after.or(header_wait)))
+    } else if SERVER_ERROR_STATUSES.contains(&status) {
+        Failure::Retryable(error, seconds(header_wait))
+    } else {
+        Failure::Fatal(error)
     }
 }
 

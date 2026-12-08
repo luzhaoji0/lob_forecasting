@@ -28,6 +28,9 @@ use crate::{
 /// Zstandard level of every data file.
 pub const ZSTD_LEVEL: i32 = 9;
 
+/// Bytes of a file read at a time while it is hashed.
+const HASH_BUFFER_BYTES: usize = 1 << 20;
+
 /// Size, digest and coverage of a finished data file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSummary {
@@ -167,7 +170,7 @@ fn widen<T: Copy + Ord>(range: &mut Option<(T, T)>, value: T) {
 
 pub(crate) fn sha256(file: &mut File) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
+    let mut buffer = vec![0; HASH_BUFFER_BYTES];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {

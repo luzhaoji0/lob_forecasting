@@ -1,14 +1,15 @@
-//! Reads stored L4 diffs and checkpoints back from their Parquet files.
+//! Reads stored L4 diffs, checkpoints and trades back from their Parquet files.
 
 use std::{
     fmt,
     fs::File,
     io,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
 use arrow_array::{
-    Array, ArrowPrimitiveType, PrimitiveArray, RecordBatch, StringArray,
+    Array, ArrowPrimitiveType, BooleanArray, PrimitiveArray, RecordBatch, StringArray,
     cast::AsArray,
     types::{Float64Type, Int64Type, UInt32Type, UInt64Type},
 };
@@ -281,6 +282,53 @@ impl Checkpoint {
     }
 }
 
+/// The resting order's side of a stored trade.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fill {
+    /// Block time of the trade in Unix milliseconds.
+    pub ts_ms: i64,
+    /// Identifier of the resting order.
+    pub oid: u64,
+    /// Size traded.
+    pub size: f64,
+}
+
+impl Fill {
+    /// Reads the fills of resting orders with a block time in `window` from the trades file at
+    /// `path`, in stored order; `None` when the file does not exist.
+    ///
+    /// A trade is stored as two rows, one per participant. The row of the resting order is the
+    /// one whose `crossed` is false; a row without `crossed` or `order_id` is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or lacks a column of the dataset.
+    pub fn read(path: &Path, window: &Range<i64>) -> Result<Option<Vec<Self>>, Error> {
+        let Some(batches) = open(path, &["ts_ms", "order_id", "crossed", "size"])? else {
+            return Ok(None);
+        };
+        let mut fills = Vec::new();
+        for batch in batches {
+            let batch = batch.map_err(|e| Error::parquet(path)(e.into()))?;
+            let ts_ms = primitive::<Int64Type>(&batch, "ts_ms", path)?;
+            let oid = primitive::<UInt64Type>(&batch, "order_id", path)?;
+            let crossed = booleans(&batch, "crossed", path)?;
+            let size = primitive::<Float64Type>(&batch, "size", path)?;
+            for row in 0..batch.num_rows() {
+                let resting = crossed.is_valid(row) && !crossed.value(row);
+                if resting && oid.is_valid(row) && window.contains(&ts_ms.value(row)) {
+                    fills.push(Self {
+                        ts_ms: ts_ms.value(row),
+                        oid: oid.value(row),
+                        size: size.value(row),
+                    });
+                }
+            }
+        }
+        Ok(Some(fills))
+    }
+}
+
 fn open(path: &Path, columns: &[&str]) -> Result<Option<ParquetRecordBatchReader>, Error> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -314,6 +362,17 @@ fn strings<'a>(batch: &'a RecordBatch, name: &str, path: &Path) -> Result<&'a St
         .ok_or_else(|| Error::invalid(path, format!("column {name} is absent or has another type")))
 }
 
+fn booleans<'a>(
+    batch: &'a RecordBatch,
+    name: &str,
+    path: &Path,
+) -> Result<&'a BooleanArray, Error> {
+    batch
+        .column_by_name(name)
+        .and_then(|column| column.as_boolean_opt())
+        .ok_or_else(|| Error::invalid(path, format!("column {name} is absent or has another type")))
+}
+
 fn optional<T: ArrowPrimitiveType>(column: &PrimitiveArray<T>, row: usize) -> Option<T::Native> {
     column.is_valid(row).then(|| column.value(row))
 }
@@ -337,7 +396,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        models::{self, L4Checkpoint, L4Diff, L4Order},
+        models::{self, L4Checkpoint, L4Diff, L4Order, Trade},
         table::Table,
         writer::TableWriter,
     };
@@ -395,6 +454,39 @@ mod tests {
             total_ask_size: 0.0,
             bids,
             asks,
+        }
+    }
+
+    /// One row of a trade, `ms` milliseconds into the hour.
+    fn stored_trade(ms: i64, order_id: Option<u64>, crossed: Option<bool>, size: f64) -> Trade {
+        Trade {
+            coin: "BTC".to_owned(),
+            symbol: "BTC".to_owned(),
+            side: models::Side::Ask,
+            price: 101.0,
+            size,
+            ts_ms: HOUR_15_MS + ms,
+            tx_hash: None,
+            trade_id: Some(7),
+            order_id,
+            crossed,
+            fee: None,
+            fee_token: None,
+            closed_pnl: None,
+            direction: None,
+            start_position: None,
+            user_address: None,
+            maker_address: None,
+            taker_address: None,
+            builder_address: None,
+            builder_fee: None,
+            deployer_fee: None,
+            priority_gas: None,
+            cloid: None,
+            twap_id: None,
+            is_liquidation: None,
+            liquidated_user: None,
+            liquidation_mark_price: None,
         }
     }
 
@@ -680,6 +772,59 @@ mod tests {
             error
                 .to_string()
                 .ends_with("more than one checkpoint in the file"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    fn test_fills_are_the_rows_of_resting_orders_within_the_window(dir: TempDir) {
+        let path = store(
+            &dir,
+            &[
+                stored_trade(-1, Some(51), Some(false), 0.5),
+                stored_trade(0, Some(51), Some(false), 0.25),
+                stored_trade(0, Some(90), Some(true), 0.25),
+                stored_trade(5, Some(52), Some(false), 2.0),
+                stored_trade(5, Some(52), Some(false), 1.0),
+                stored_trade(6, None, Some(false), 3.0),
+                stored_trade(7, Some(53), None, 4.0),
+                stored_trade(10, Some(54), Some(false), 5.0),
+            ],
+        );
+
+        let fills = Fill::read(&path, &(HOUR_15_MS..HOUR_15_MS + 10)).unwrap();
+
+        let fill = |ms, oid, size| Fill {
+            ts_ms: HOUR_15_MS + ms,
+            oid,
+            size,
+        };
+        assert_eq!(
+            fills,
+            Some(vec![fill(0, 51, 0.25), fill(5, 52, 2.0), fill(5, 52, 1.0)])
+        );
+    }
+
+    #[rstest]
+    fn test_absent_trades_file_reads_as_none_and_an_empty_one_as_no_fills(dir: TempDir) {
+        let window = HOUR_15_MS..HOUR_15_MS + 10;
+
+        let absent = Fill::read(&dir.path().join("absent.parquet"), &window).unwrap();
+        let empty = Fill::read(&store::<Trade>(&dir, &[]), &window).unwrap();
+
+        assert_eq!((absent, empty), (None, Some(Vec::new())));
+    }
+
+    #[rstest]
+    fn test_trades_file_without_a_column_is_an_error(dir: TempDir) {
+        let path = store(&dir, &[stored_diff(0, 51, DiffType::New, Some(1.0))]);
+
+        let error = Fill::read(&path, &(0..i64::MAX)).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .ends_with("column order_id is absent or has another type"),
             "{error}"
         );
     }
