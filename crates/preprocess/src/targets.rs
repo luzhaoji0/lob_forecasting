@@ -1,13 +1,8 @@
 //! Targets: the column of a targets array, one row per grid point.
 
-use std::num::NonZeroU32;
-
-use serde::Deserialize;
-
 use crate::{
-    error::Error,
-    npy::{Column, Dtype},
-    spec::Definition,
+    config::Definition,
+    npy::Dtype,
     stream::{Kind, Step},
 };
 
@@ -34,59 +29,37 @@ impl Path {
 
 /// One `f32` column computed at each grid point from what follows it.
 pub(crate) trait Target {
-    fn column(&self) -> Column;
+    fn definition(&self) -> Definition;
 
     /// Returns the target of the grid point at position `at` of `path`; `None` when the path
     /// ends before the future the target needs.
     fn compute(&self, path: &Path, at: usize) -> Option<f32>;
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Clock {
-    Trades,
+/// Returns the target of a targets array.
+pub(crate) fn target() -> Box<dyn Target> {
+    Box::new(MidChangeOverFills::new(10))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MidChangeParams {
-    clock: Clock,
-    horizon: NonZeroU32,
-}
-
-/// Returns the target `definition` names.
-pub(crate) fn target(definition: &Definition) -> Result<Box<dyn Target>, Error> {
-    Ok(match definition.name.as_str() {
-        "mid_change" => {
-            let MidChangeParams { clock, horizon } = definition.params_as("target")?;
-            match clock {
-                Clock::Trades => Box::new(MidChangeOverFills {
-                    horizon: horizon.get(),
-                }),
-            }
-        }
-        name => return Err(Error::InvalidSpec(format!("unknown target {name}"))),
-    })
-}
-
+/// Mid price after fill number `horizon` that follows the grid point, minus mid price at the
+/// grid point. Every fill of a resting order counts, at any depth; NaN when fewer fills follow
+/// in the stored data up to the end of the next hour, or while a side has no open order at
+/// either end.
 struct MidChangeOverFills {
     horizon: u32,
 }
 
+impl MidChangeOverFills {
+    const fn new(horizon: u32) -> Self {
+        Self { horizon }
+    }
+}
+
 impl Target for MidChangeOverFills {
-    fn column(&self) -> Column {
-        let horizon = self.horizon;
-        let description = format!(
-            "Mid price after fill number {horizon} that follows the grid point, minus mid price \
-             at the grid point. Every fill of a resting order counts, at any depth; NaN when \
-             fewer fills follow in the stored data up to the end of the next hour, or while a \
-             side has no open order at either end"
-        );
-        Column {
-            name: "mid_change".to_owned(),
-            dtype: Dtype::F32,
-            description,
-        }
+    fn definition(&self) -> Definition {
+        Definition::new("mid_change", Dtype::F32)
+            .param("clock", "trades")
+            .param("horizon", self.horizon)
     }
 
     fn compute(&self, path: &Path, at: usize) -> Option<f32> {
@@ -100,19 +73,10 @@ impl Target for MidChangeOverFills {
 mod tests {
     use lob_forecasting_core::l4_book::Side;
     use rstest::rstest;
-    use serde_json::{Value, json};
 
     use super::*;
+    use crate::config::{Category, Config, testing::grid};
     use crate::stream::{Phase, Quote, testing::quote};
-
-    fn build(definition: Value) -> Result<Box<dyn Target>, Error> {
-        target(&serde_json::from_value(definition).unwrap())
-    }
-
-    fn over_fills(horizon: u32) -> Box<dyn Target> {
-        let params = json!({ "clock": "trades", "horizon": horizon });
-        build(json!({ "name": "mid_change", "params": params })).unwrap()
-    }
 
     /// A path with one point per `(kind, mid after the point)`; no mid leaves the bid side
     /// empty.
@@ -158,7 +122,7 @@ mod tests {
             (Kind::Execute, Some(101.0)),
             (Kind::Execute, Some(99.0)),
         ]);
-        let target = over_fills(horizon);
+        let target = MidChangeOverFills::new(horizon);
 
         let targets = [0, 1, 2, 3, 4].map(|at| target.compute(&path, at));
 
@@ -172,7 +136,7 @@ mod tests {
             (Kind::Execute, Some(100.0)),
             (Kind::Execute, None),
         ]);
-        let target = over_fills(1);
+        let target = MidChangeOverFills::new(1);
 
         let targets = [0, 1].map(|at| target.compute(&path, at));
 
@@ -180,41 +144,15 @@ mod tests {
     }
 
     #[rstest]
-    fn test_column_states_the_horizon() {
-        let column = over_fills(10).column();
+    fn test_definition_states_the_horizon() {
+        let definition = MidChangeOverFills::new(10).definition();
 
         assert_eq!(
-            (column.name.as_str(), column.dtype),
+            (definition.column.name.as_str(), definition.column.dtype),
             ("mid_change", Dtype::F32)
         );
-        assert!(
-            column
-                .description
-                .starts_with("Mid price after fill number 10 that follows")
-        );
-    }
-
-    #[rstest]
-    #[case(json!("return"), "unknown target return")]
-    #[case(json!("mid_change"), "target mid_change: missing field `clock`")]
-    #[case(
-        json!({ "name": "mid_change", "params": { "clock": "events", "horizon": 20 } }),
-        "target mid_change: unknown variant `events`, expected `trades`"
-    )]
-    #[case(
-        json!({ "name": "mid_change", "params": { "clock": "trades", "horizon": 0 } }),
-        "target mid_change: invalid value: integer `0`, expected a nonzero u32"
-    )]
-    #[case(
-        json!({ "name": "mid_change", "params": { "clock": "trades", "horizon": 10, "unit": 1 } }),
-        "target mid_change: unknown field `unit`, expected `clock` or `horizon`"
-    )]
-    fn test_unknown_target_or_parameter_is_refused(
-        #[case] definition: Value,
-        #[case] reason: &str,
-    ) {
-        let error = build(definition).err().unwrap();
-
-        assert_eq!(error.to_string(), format!("invalid spec: {reason}"));
+        let config = Config::new(Category::Targets, "source", 1.0, grid(20, 5), &[definition]);
+        let params = r#""params": { "clock": "trades", "horizon": 10 }"#;
+        assert!(config.text().contains(params), "{}", config.text());
     }
 }

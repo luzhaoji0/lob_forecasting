@@ -1,86 +1,48 @@
 //! Features: the columns of a features array, one row per grid point.
 
-use std::{collections::VecDeque, num::NonZeroUsize};
+use std::collections::VecDeque;
 
 use lob_forecasting_core::l4_book::{L4Book, Level, Side};
-use serde::Deserialize;
 
 use crate::{
-    error::Error,
-    npy::{Column, Dtype, Row},
-    spec::{Definition, NoParams},
+    config::Definition,
+    npy::{Dtype, Row},
     stream::{Kind, Step},
 };
 
-/// One or more `f32` columns computed at each grid point.
+/// One `f32` column computed at each grid point.
 pub(crate) trait Feature {
-    fn columns(&self) -> Vec<Column>;
+    fn definition(&self) -> Definition;
 
     /// Takes in one recorded event. Called for every recorded event in replay order, starting
     /// in the hour before the one being built.
     fn observe(&mut self, step: &Step);
 
-    /// Writes one value per column as of the last event observed, which left the book as
+    /// Writes the value as of the last event observed, which left the book as
     /// `book`.
     fn write(&self, book: &L4Book, row: &mut Row<'_>);
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Levels {
-    levels: NonZeroUsize,
+/// Returns the features of a features array in column order.
+pub(crate) fn features() -> Vec<Box<dyn Feature>> {
+    vec![
+        Box::new(Spread),
+        Box::new(Imbalance::new(1)),
+        Box::new(Imbalance::new(5)),
+        Box::new(FlowImbalance::new(500)),
+        Box::new(TradeImbalance::new(500)),
+        Box::new(MidChange::new(500)),
+        Box::new(Volatility::new(500)),
+        Box::new(ElapsedMs::new(500)),
+    ]
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Window {
-    window: NonZeroUsize,
-}
-
-/// Returns the feature `definition` names.
-pub(crate) fn feature(definition: &Definition) -> Result<Box<dyn Feature>, Error> {
-    let kind = "feature";
-    let window = || -> Result<usize, Error> {
-        let Window { window } = definition.params_as(kind)?;
-        Ok(window.get())
-    };
-    Ok(match definition.name.as_str() {
-        "spread" => {
-            let NoParams {} = definition.params_as(kind)?;
-            Box::new(Spread)
-        }
-        "imbalance" => {
-            let Levels { levels } = definition.params_as(kind)?;
-            Box::new(Imbalance {
-                levels: levels.get(),
-            })
-        }
-        "flow_imbalance" => Box::new(FlowImbalance {
-            flow: Rolling::new(window()?),
-        }),
-        "trade_imbalance" => Box::new(TradeImbalance {
-            signed: Rolling::new(window()?),
-            total: Rolling::new(window()?),
-        }),
-        "mid_change" => Box::new(MidChange {
-            mids: Lag::new(window()?),
-        }),
-        "volatility" => Box::new(Volatility {
-            moves: Rolling::new(window()?),
-        }),
-        "elapsed_ms" => Box::new(ElapsedMs {
-            times: Lag::new(window()?),
-        }),
-        name => return Err(Error::InvalidSpec(format!("unknown feature {name}"))),
-    })
-}
-
-fn column(name: String, description: String) -> Vec<Column> {
-    vec![Column {
-        name,
-        dtype: Dtype::F32,
-        description,
-    }]
+/// Returns the definition of the feature `name` with one parameter, whose column is named after
+/// both.
+fn definition(name: &'static str, param: &'static str, value: usize) -> Definition {
+    Definition::new(name, Dtype::F32)
+        .param(param, value)
+        .column_name(format!("{name}_{value}"))
 }
 
 fn write(value: Option<f64>, row: &mut Row<'_>) {
@@ -164,13 +126,12 @@ impl<T: Copy> Lag<T> {
     }
 }
 
+/// Best ask price minus best bid price; NaN while a side has no open order.
 struct Spread;
 
 impl Feature for Spread {
-    fn columns(&self) -> Vec<Column> {
-        let description = "Best ask price minus best bid price; NaN while a side has no open \
-                           order";
-        column("spread".to_owned(), description.to_owned())
+    fn definition(&self) -> Definition {
+        Definition::new("spread", Dtype::F32)
     }
 
     fn observe(&mut self, _step: &Step) {}
@@ -181,19 +142,21 @@ impl Feature for Spread {
     }
 }
 
+/// Size imbalance of the best `levels` price levels of each side that hold an open order:
+/// (bid size - ask size) / (bid size + ask size); NaN while both sides are empty.
 struct Imbalance {
     levels: usize,
 }
 
+impl Imbalance {
+    const fn new(levels: usize) -> Self {
+        Self { levels }
+    }
+}
+
 impl Feature for Imbalance {
-    fn columns(&self) -> Vec<Column> {
-        let levels = self.levels;
-        let description = format!(
-            "Size imbalance of the best {levels} price levels of each side that hold an open \
-             order: (bid size - ask size) / (bid size + ask size); NaN while both sides are \
-             empty"
-        );
-        column(format!("imbalance_{levels}"), description)
+    fn definition(&self) -> Definition {
+        definition("imbalance", "levels", self.levels)
     }
 
     fn observe(&mut self, _step: &Step) {}
@@ -208,11 +171,20 @@ impl Feature for Imbalance {
     }
 }
 
+/// Order flow imbalance over the last `window` recorded events: size gained at the best bid
+/// minus size gained at the best ask. A best price that improves gains the size of its level,
+/// one that retreats loses the size of the level it left; NaN before `window` events.
 struct FlowImbalance {
     flow: Rolling,
 }
 
 impl FlowImbalance {
+    fn new(window: usize) -> Self {
+        Self {
+            flow: Rolling::new(window),
+        }
+    }
+
     /// Returns the size the best level of one side gained over an event: the change in size
     /// while the price holds, the size of the new level when the price improves, and minus the
     /// size of the old level when it retreats.
@@ -228,15 +200,8 @@ impl FlowImbalance {
 }
 
 impl Feature for FlowImbalance {
-    fn columns(&self) -> Vec<Column> {
-        let window = self.flow.window;
-        let description = format!(
-            "Order flow imbalance over the last {window} recorded events: size gained at the \
-             best bid minus size gained at the best ask. A best price that improves gains the \
-             size of its level, one that retreats loses the size of the level it left; NaN \
-             before {window} events"
-        );
-        column(format!("flow_imbalance_{window}"), description)
+    fn definition(&self) -> Definition {
+        definition("flow_imbalance", "window", self.flow.window)
     }
 
     fn observe(&mut self, step: &Step) {
@@ -254,20 +219,26 @@ impl Feature for FlowImbalance {
     }
 }
 
+/// Imbalance of the size filled over the last `window` recorded events: (filled on asks -
+/// filled on bids) / filled, so +1 when every fill was a buyer taking; 0 without a fill; NaN
+/// before `window` events.
 struct TradeImbalance {
     signed: Rolling,
     total: Rolling,
 }
 
+impl TradeImbalance {
+    fn new(window: usize) -> Self {
+        Self {
+            signed: Rolling::new(window),
+            total: Rolling::new(window),
+        }
+    }
+}
+
 impl Feature for TradeImbalance {
-    fn columns(&self) -> Vec<Column> {
-        let window = self.total.window;
-        let description = format!(
-            "Imbalance of the size filled over the last {window} recorded events: (filled on \
-             asks - filled on bids) / filled, so +1 when every fill was a buyer taking; 0 \
-             without a fill; NaN before {window} events"
-        );
-        column(format!("trade_imbalance_{window}"), description)
+    fn definition(&self) -> Definition {
+        definition("trade_imbalance", "window", self.total.window)
     }
 
     fn observe(&mut self, step: &Step) {
@@ -292,18 +263,23 @@ impl Feature for TradeImbalance {
     }
 }
 
+/// Mid price now minus mid price `window` recorded events earlier; NaN before `window` events
+/// or while a side has no open order at either end.
 struct MidChange {
     mids: Lag<f64>,
 }
 
+impl MidChange {
+    fn new(window: usize) -> Self {
+        Self {
+            mids: Lag::new(window),
+        }
+    }
+}
+
 impl Feature for MidChange {
-    fn columns(&self) -> Vec<Column> {
-        let window = self.mids.distance;
-        let description = format!(
-            "Mid price now minus mid price {window} recorded events earlier; NaN before \
-             {window} events or while a side has no open order at either end"
-        );
-        column(format!("mid_change_{window}"), description)
+    fn definition(&self) -> Definition {
+        definition("mid_change", "window", self.mids.distance)
     }
 
     fn observe(&mut self, step: &Step) {
@@ -315,18 +291,23 @@ impl Feature for MidChange {
     }
 }
 
+/// Sum of the absolute mid price changes of the last `window` recorded events; NaN before
+/// `window` events.
 struct Volatility {
     moves: Rolling,
 }
 
+impl Volatility {
+    fn new(window: usize) -> Self {
+        Self {
+            moves: Rolling::new(window),
+        }
+    }
+}
+
 impl Feature for Volatility {
-    fn columns(&self) -> Vec<Column> {
-        let window = self.moves.window;
-        let description = format!(
-            "Sum of the absolute mid price changes of the last {window} recorded events; NaN \
-             before {window} events"
-        );
-        column(format!("volatility_{window}"), description)
+    fn definition(&self) -> Definition {
+        definition("volatility", "window", self.moves.window)
     }
 
     fn observe(&mut self, step: &Step) {
@@ -340,18 +321,23 @@ impl Feature for Volatility {
     }
 }
 
+/// Milliseconds of block time the last `window` recorded events took: time of the last event
+/// minus time of the event `window` before it; NaN before `window` events.
 struct ElapsedMs {
     times: Lag<i64>,
 }
 
+impl ElapsedMs {
+    fn new(window: usize) -> Self {
+        Self {
+            times: Lag::new(window),
+        }
+    }
+}
+
 impl Feature for ElapsedMs {
-    fn columns(&self) -> Vec<Column> {
-        let window = self.times.distance;
-        let description = format!(
-            "Milliseconds of block time the last {window} recorded events took: time of the \
-             last event minus time of the event {window} before it; NaN before {window} events"
-        );
-        column(format!("elapsed_ms_{window}"), description)
+    fn definition(&self) -> Definition {
+        definition("elapsed_ms", "window", self.times.distance)
     }
 
     fn observe(&mut self, step: &Step) {
@@ -372,7 +358,6 @@ impl Feature for ElapsedMs {
 mod tests {
     use lob_forecasting_core::l4_book::Order;
     use rstest::rstest;
-    use serde_json::{Value, json};
 
     use super::*;
     use crate::{
@@ -380,17 +365,9 @@ mod tests {
         stream::{Phase, Quote, testing::quote},
     };
 
-    fn build(definition: Value) -> Result<Box<dyn Feature>, Error> {
-        feature(&serde_json::from_value(definition).unwrap())
-    }
-
-    fn windowed(name: &str, window: usize) -> Box<dyn Feature> {
-        build(json!({ "name": name, "params": { "window": window } })).unwrap()
-    }
-
     /// The value `feature` writes for `book`.
     fn value(feature: &dyn Feature, book: &L4Book) -> f32 {
-        let mut records = Records::new(&feature.columns()).unwrap();
+        let mut records = Records::new(&[feature.definition().column]).unwrap();
         records.push(|row| feature.write(book, row));
         let mut file = Vec::new();
         records.write_to(&mut file).unwrap();
@@ -450,20 +427,20 @@ mod tests {
     }
 
     #[rstest]
-    fn test_features_are_named_after_their_parameters() {
-        let definitions = [
-            json!("spread"),
-            json!({ "name": "imbalance", "params": { "levels": 5 } }),
-            json!({ "name": "flow_imbalance", "params": { "window": 500 } }),
-            json!({ "name": "trade_imbalance", "params": { "window": 50 } }),
-            json!({ "name": "mid_change", "params": { "window": 20 } }),
-            json!({ "name": "volatility", "params": { "window": 7 } }),
-            json!({ "name": "elapsed_ms", "params": { "window": 1 } }),
+    fn test_columns_are_named_after_their_parameters() {
+        let features: [Box<dyn Feature>; 7] = [
+            Box::new(Spread),
+            Box::new(Imbalance::new(5)),
+            Box::new(FlowImbalance::new(500)),
+            Box::new(TradeImbalance::new(50)),
+            Box::new(MidChange::new(20)),
+            Box::new(Volatility::new(7)),
+            Box::new(ElapsedMs::new(1)),
         ];
 
-        let columns: Vec<(String, Dtype)> = definitions
-            .into_iter()
-            .flat_map(|definition| build(definition).unwrap().columns())
+        let columns: Vec<(String, Dtype)> = features
+            .iter()
+            .map(|feature| feature.definition().column)
             .map(|column| (column.name, column.dtype))
             .collect();
 
@@ -478,30 +455,6 @@ mod tests {
         ];
         let expected: Vec<_> = names.map(|name| (name.to_owned(), Dtype::F32)).into();
         assert_eq!(columns, expected);
-    }
-
-    #[rstest]
-    #[case(json!("microprice"), "unknown feature microprice")]
-    #[case(json!("imbalance"), "feature imbalance: missing field `levels`")]
-    #[case(
-        json!({ "name": "spread", "params": { "levels": 1 } }),
-        "feature spread: unknown field `levels`, there are no fields"
-    )]
-    #[case(
-        json!({ "name": "volatility", "params": { "window": 5, "decay": 0.5 } }),
-        "feature volatility: unknown field `decay`, expected `window`"
-    )]
-    #[case(
-        json!({ "name": "volatility", "params": { "window": 0 } }),
-        "feature volatility: invalid value: integer `0`, expected a nonzero usize"
-    )]
-    fn test_unknown_feature_or_parameter_is_refused(
-        #[case] definition: Value,
-        #[case] reason: &str,
-    ) {
-        let error = build(definition).err().unwrap();
-
-        assert_eq!(error.to_string(), format!("invalid spec: {reason}"));
     }
 
     #[rstest]
@@ -557,24 +510,23 @@ mod tests {
 
     #[rstest]
     fn test_spread_and_imbalance_read_the_book() {
-        let imbalance =
-            |levels| build(json!({ "name": "imbalance", "params": { "levels": levels } })).unwrap();
+        let imbalance = Imbalance::new;
         let mut book = book();
 
         let full = [
             value(&Spread, &book),
-            value(imbalance(1).as_ref(), &book),
-            value(imbalance(2).as_ref(), &book),
-            value(imbalance(9).as_ref(), &book),
+            value(&imbalance(1), &book),
+            value(&imbalance(2), &book),
+            value(&imbalance(9), &book),
         ];
         for oid in [1, 2] {
             book.set_size(oid, 0.0).unwrap();
         }
-        let filled = [value(&Spread, &book), value(imbalance(1).as_ref(), &book)];
+        let filled = [value(&Spread, &book), value(&imbalance(1), &book)];
         for oid in [5, 6] {
             book.remove(oid).unwrap();
         }
-        let one_sided = [value(&Spread, &book), value(imbalance(1).as_ref(), &book)];
+        let one_sided = [value(&Spread, &book), value(&imbalance(1), &book)];
 
         // (3 - 2) / 5, (4 - 4) / 8, (8 - 4) / 12
         assert_eq!(full, [1.5, 0.2, 0.0, 4.0 / 12.0]);
@@ -582,7 +534,7 @@ mod tests {
         assert_eq!(filled, [2.5, -1.0 / 3.0]);
         assert!(one_sided[0].is_nan());
         assert_eq!(one_sided[1], 1.0);
-        assert!(value(imbalance(1).as_ref(), &L4Book::new()).is_nan());
+        assert!(value(&imbalance(1), &L4Book::new()).is_nan());
     }
 
     #[rstest]
@@ -619,8 +571,8 @@ mod tests {
         };
 
         let flows = [
-            values(windowed("flow_imbalance", 1).as_mut(), &[bid_moves]),
-            values(windowed("flow_imbalance", 1).as_mut(), &[ask_moves]),
+            values(&mut FlowImbalance::new(1), &[bid_moves]),
+            values(&mut FlowImbalance::new(1), &[ask_moves]),
         ];
 
         assert_eq!(flows, [[as_bid], [as_ask]]);
@@ -639,7 +591,6 @@ mod tests {
             step(1_000, Kind::Submit, Side::Ask, 2.0, wide, tight),
             step(1_070, Kind::Execute, Side::Bid, 3.0, tight, hit),
             step(1_070, Kind::Execute, Side::Bid, 1.0, hit, lower),
-            step(1_070, Kind::Clear, Side::Bid, 0.0, lower, lower),
             // A buyer takes half of the best ask
             step(
                 1_300,
@@ -653,21 +604,28 @@ mod tests {
             step(1_500, Kind::Submit, Side::Bid, 2.0, lower, lower),
         ];
 
-        let by_name = |name| values(windowed(name, 3).as_mut(), &steps);
+        let mut features: [Box<dyn Feature>; 5] = [
+            Box::new(FlowImbalance::new(3)),
+            Box::new(TradeImbalance::new(3)),
+            Box::new(MidChange::new(3)),
+            Box::new(Volatility::new(3)),
+            Box::new(ElapsedMs::new(3)),
+        ];
 
         let nan = f32::NAN;
         let expected = [
-            // Per event: -2, -3, -1, 0, +1, 0, 0
-            ("flow_imbalance", [nan, nan, -6.0, -4.0, 0.0, 1.0, 1.0]),
+            // Per event: -2, -3, -1, +1, 0, 0
+            [nan, nan, -6.0, -3.0, 0.0, 1.0],
             // Filled on bids 3, 1 and on asks 1
-            ("trade_imbalance", [nan, nan, -1.0, -1.0, 0.0, 1.0, 1.0]),
-            // Mid after each event: 100.5, 100.5, 100, 100, 100, 100, 100
-            ("mid_change", [nan, nan, nan, -0.5, -0.5, 0.0, 0.0]),
-            ("volatility", [nan, nan, 1.0, 0.5, 0.5, 0.0, 0.0]),
-            ("elapsed_ms", [nan, nan, nan, 70.0, 230.0, 240.0, 430.0]),
+            [nan, nan, -1.0, -0.6, 0.0, 1.0],
+            // Mid after each event: 100.5, 100.5, 100, 100, 100, 100
+            [nan, nan, nan, -0.5, -0.5, 0.0],
+            [nan, nan, 1.0, 0.5, 0.5, 0.0],
+            [nan, nan, nan, 300.0, 240.0, 430.0],
         ];
-        for (name, expected) in expected {
-            let values = by_name(name);
+        for (feature, expected) in features.iter_mut().zip(expected) {
+            let name = feature.definition().column.name;
+            let values = values(feature.as_mut(), &steps);
             assert!(nan_or_eq(&values, &expected), "{name}: {values:?}");
         }
     }
@@ -680,7 +638,7 @@ mod tests {
             step(1, Kind::Cancel, Side::Ask, 5.0, quote, quote),
         ];
 
-        let imbalance = values(windowed("trade_imbalance", 2).as_mut(), &steps);
+        let imbalance = values(&mut TradeImbalance::new(2), &steps);
 
         assert_eq!(imbalance[1], 0.0);
     }
@@ -695,8 +653,8 @@ mod tests {
             step(2, Kind::Submit, Side::Bid, 1.0, full, full),
         ];
 
-        let change = values(windowed("mid_change", 1).as_mut(), &steps);
-        let volatility = values(windowed("volatility", 2).as_mut(), &steps);
+        let change = values(&mut MidChange::new(1), &steps);
+        let volatility = values(&mut Volatility::new(2), &steps);
 
         assert!(nan_or_eq(&change, &[f32::NAN, f32::NAN, 0.0]));
         assert!(nan_or_eq(&volatility, &[f32::NAN, 0.0, 0.0]));

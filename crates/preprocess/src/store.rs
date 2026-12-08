@@ -5,42 +5,25 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
-use chrono::{DateTime, SecondsFormat, Timelike, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use chrono::{DateTime, Timelike, Utc};
 
 use crate::{
+    config::{self, Category, Config},
     error::Error,
-    npy::{Column, Records},
-    spec::{Build, Category, HASH_CHARS},
+    npy::Records,
 };
 
 const CONFIG_FILE: &str = "config.json";
 
-/// Content of the `config.json` of a build directory.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// What defines the arrays; its hash names the directory.
-    pub build: Value,
-    /// Columns of every array in the directory.
-    pub columns: Vec<Column>,
-    /// Revision of the code that created the directory, when known.
-    pub code_revision: Option<String>,
-    /// Creation time of the directory, RFC 3339 in UTC.
-    pub created_utc: String,
-}
-
 /// A build directory found on disk.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredBuild {
     /// Name of the directory.
     pub hash: String,
-    /// Its configuration.
-    pub config: Config,
-    created: DateTime<Utc>,
+    modified: SystemTime,
 }
 
 /// The directory tree that holds every build.
@@ -58,58 +41,37 @@ impl BuildStore {
         }
     }
 
-    /// Returns the directory of `build`, whether or not it exists.
-    #[must_use]
-    pub fn dir(&self, build: &Build) -> PathBuf {
-        self.category_dir(build.category()).join(build.hash())
+    /// Returns the directory of the build of `config`, whether or not it exists.
+    pub(crate) fn dir(&self, config: &Config) -> PathBuf {
+        self.category_dir(config.category()).join(config.hash())
     }
 
-    /// Returns the directory of `build`, created with its configuration if it does not exist.
-    ///
-    /// An existing directory keeps its configuration, including its creation time.
+    /// Returns the directory of the build of `config`, created with its `config.json` if it
+    /// does not exist.
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory holds the configuration of another build, was built
-    /// with other column names or types than `columns`, or cannot be read or written.
-    pub fn open(
-        &self,
-        build: &Build,
-        columns: &[Column],
-        code_revision: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<PathBuf, Error> {
-        let dir = self.dir(build);
-        let config_path = dir.join(CONFIG_FILE);
-        if let Some(stored) = read_config(&config_path)? {
-            if stored.build != *build.content() {
-                return Err(Error::BuildMismatch { path: dir });
+    /// Returns an error if the directory holds another `config.json` than `config`, or cannot
+    /// be read or written.
+    pub(crate) fn open(&self, config: &Config) -> Result<PathBuf, Error> {
+        let dir = self.dir(config);
+        let path = dir.join(CONFIG_FILE);
+        match fs::read(&path) {
+            Ok(stored) if stored == config.text().as_bytes() => Ok(dir),
+            Ok(_) => Err(Error::BuildMismatch { path: dir }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                write_atomically(&path, |file| file.write_all(config.text().as_bytes()))?;
+                Ok(dir)
             }
-            let layout = |columns: &[Column]| -> Vec<_> {
-                let layout = columns.iter().map(|c| (c.name.clone(), c.dtype));
-                layout.collect()
-            };
-            if layout(&stored.columns) != layout(columns) {
-                return Err(Error::ColumnsChanged { path: dir });
-            }
-            return Ok(dir);
+            Err(e) => Err(Error::io(&path)(e)),
         }
-        let config = Config {
-            build: build.content().clone(),
-            columns: columns.to_vec(),
-            code_revision: code_revision.map(str::to_owned),
-            created_utc: now.to_rfc3339_opts(SecondsFormat::Millis, true),
-        };
-        let mut text = serde_json::to_string_pretty(&config).map_err(Error::json(&config_path))?;
-        text.push('\n');
-        write_atomically(&config_path, |file| file.write_all(text.as_bytes()))?;
-        Ok(dir)
     }
 
-    /// Returns the builds of `category`, oldest first.
+    /// Returns the builds of `category`, oldest first by the modification time of their
+    /// `config.json`.
     ///
-    /// A build is a directory named by 8 hexadecimal characters that holds a readable
-    /// `config.json`; anything else in the category directory is left out.
+    /// A build is a directory named by the hash of the `config.json` it holds; anything else
+    /// in the category directory is left out.
     ///
     /// # Errors
     ///
@@ -124,43 +86,36 @@ impl BuildStore {
         let mut builds = Vec::new();
         for entry in entries {
             let entry = entry.map_err(Error::io(&dir))?;
-            let Ok(hash) = entry.file_name().into_string() else {
-                continue;
-            };
-            let named_by_hash = hash.len() == HASH_CHARS
-                && hash
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
 
             // `DirEntry::file_type` does not follow symbolic links
-            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if !(named_by_hash && is_dir) {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            let Ok(Some(config)) = read_config(&entry.path().join(CONFIG_FILE)) else {
+            let path = entry.path().join(CONFIG_FILE);
+            let Ok(config) = fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(created) = DateTime::parse_from_rfc3339(&config.created_utc) else {
+            let hash = config::hash(config.as_bytes());
+            if entry.file_name().to_str() != Some(hash.as_str()) {
+                continue;
+            }
+            let Ok(modified) = fs::metadata(&path).and_then(|file| file.modified()) else {
                 continue;
             };
-            builds.push(StoredBuild {
-                hash,
-                config,
-                created: created.to_utc(),
-            });
+            builds.push(StoredBuild { hash, modified });
         }
-        builds.sort_by(|a, b| (a.created, &a.hash).cmp(&(b.created, &b.hash)));
+        builds.sort_by(|a, b| (a.modified, &a.hash).cmp(&(b.modified, &b.hash)));
         Ok(builds)
     }
 
     /// Removes the oldest builds of the category of `current` until at most `keep` remain, and
-    /// returns the names of the removed directories. `current` itself is never removed.
+    /// returns the names of the removed directories. The build of `current` is never removed.
     ///
     /// # Errors
     ///
     /// Returns an error if the category directory cannot be listed or a build cannot be
     /// removed.
-    pub fn evict(&self, current: &Build, keep: usize) -> Result<Vec<String>, Error> {
+    pub(crate) fn evict(&self, current: &Config, keep: usize) -> Result<Vec<String>, Error> {
         let category_dir = self.category_dir(current.category());
         let builds = self.list(current.category())?;
         let excess = builds.len().saturating_sub(keep);
@@ -178,13 +133,13 @@ impl BuildStore {
         Ok(removed)
     }
 
-    /// Removes the directory of `build` with everything in it, if it exists.
+    /// Removes the directory of the build of `config` with everything in it, if it exists.
     ///
     /// # Errors
     ///
     /// Returns an error if the directory exists and cannot be removed.
-    pub fn remove(&self, build: &Build) -> Result<(), Error> {
-        let dir = self.dir(build);
+    pub(crate) fn remove(&self, config: &Config) -> Result<(), Error> {
+        let dir = self.dir(config);
         match fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io(&dir)(e)),
             _ => Ok(()),
@@ -238,18 +193,6 @@ fn write_atomically(
     fs::rename(&tmp_path, path).map_err(Error::io(path))
 }
 
-/// Reads the configuration file at `path`; `None` when the file does not exist.
-fn read_config(path: &Path) -> Result<Option<Config>, Error> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::io(path)(e)),
-    };
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(Error::json(path))
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -258,8 +201,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        npy::Dtype,
-        spec::testing::{SPEC, spec},
+        config::testing::{self, SOURCE, grid},
+        npy::{Column, Dtype},
     };
 
     #[fixture]
@@ -268,24 +211,28 @@ mod tests {
     }
 
     fn store(dir: &TempDir) -> BuildStore {
-        BuildStore::new(&dir.path().join("processed"))
+        BuildStore::new(&dir.path().join("preprocessed"))
     }
 
-    fn columns() -> Vec<Column> {
-        vec![
-            Column::new("spread", Dtype::F32, "best ask minus best bid"),
-            Column::new("imbalance_5", Dtype::F32, "size imbalance over 5 levels"),
-        ]
-    }
-
-    /// The features build of the test spec with its stride set to `stride`.
-    fn features(stride: u32) -> Build {
-        let text = SPEC.replace(r#""stride": 5"#, &format!(r#""stride": {stride}"#));
-        spec(&text).unwrap().build(Category::Features)
+    /// The configuration of a features build with `stride`.
+    fn features(stride: u32) -> Config {
+        let grid = grid(20, stride);
+        Config::new(Category::Features, SOURCE, 1.0, grid, &testing::features())
     }
 
     fn at(hour: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 5, hour, 30, 15).unwrap()
+    }
+
+    /// Opens the build of `config` and sets the modification time of its `config.json`.
+    fn open_at(store: &BuildStore, config: &Config, hour: u32) -> PathBuf {
+        let dir = store.open(config).unwrap();
+        let file = File::options()
+            .write(true)
+            .open(dir.join("config.json"))
+            .unwrap();
+        file.set_modified(at(hour).into()).unwrap();
+        dir
     }
 
     fn hashes(builds: &[StoredBuild]) -> Vec<&str> {
@@ -293,116 +240,57 @@ mod tests {
     }
 
     #[rstest]
-    fn test_open_creates_the_directory_with_its_configuration(dir: TempDir) {
+    fn test_directory_is_named_by_the_hash_of_the_config_file_it_holds(dir: TempDir) {
         let store = store(&dir);
+        let config = features(5);
 
-        let opened = store
-            .open(&features(5), &columns(), Some("d98ec5f"), at(8))
-            .unwrap();
+        let opened = store.open(&config).unwrap();
 
-        assert_eq!(opened, dir.path().join("processed/features/f04e7ee5"));
-        let config = fs::read_to_string(opened.join("config.json")).unwrap();
-        let expected = r#"{
-  "build": {
-    "features": [
-      {
-        "name": "spread",
-        "params": {}
-      },
-      {
-        "name": "imbalance",
-        "params": {
-          "levels": 5
-        }
-      }
-    ],
-    "grid": {
-      "max_depth_ticks": 20,
-      "stride": 5
-    },
-    "source": "0xarchive/hyperliquid/perp/BTC-USD",
-    "tick": 1.0
-  },
-  "columns": [
-    {
-      "name": "spread",
-      "dtype": "f32",
-      "description": "best ask minus best bid"
-    },
-    {
-      "name": "imbalance_5",
-      "dtype": "f32",
-      "description": "size imbalance over 5 levels"
-    }
-  ],
-  "code_revision": "d98ec5f",
-  "created_utc": "2026-12-05T08:30:15.000Z"
-}
-"#;
-        assert_eq!(config, expected);
+        let named = dir.path().join("preprocessed/features").join(config.hash());
+        assert_eq!(opened, named);
+        assert_eq!(store.dir(&config), named);
+        let file = fs::read_to_string(opened.join("config.json")).unwrap();
+        assert_eq!(file, config.text());
         assert!(!opened.join("config.json.tmp").exists());
     }
 
     #[rstest]
-    fn test_reopening_keeps_the_stored_configuration(dir: TempDir) {
+    fn test_reopening_leaves_the_directory_as_it_is(dir: TempDir) {
         let store = store(&dir);
-        let first = store.open(&features(5), &columns(), None, at(8)).unwrap();
-        let mut reworded = columns();
-        reworded[0].description = "spread in ticks".to_owned();
+        let first = open_at(&store, &features(5), 8);
 
-        let second = store
-            .open(&features(5), &reworded, Some("420c081"), at(9))
-            .unwrap();
+        let second = store.open(&features(5)).unwrap();
 
         assert_eq!(second, first);
-        let stored = &store.list(Category::Features).unwrap()[0].config;
-        assert_eq!(stored.columns, columns());
-        assert_eq!(stored.code_revision, None);
-        assert_eq!(stored.created_utc, "2026-12-05T08:30:15.000Z");
-    }
-
-    #[rstest]
-    #[case(Column::new("spread_ticks", Dtype::F32, ""))]
-    #[case(Column::new("spread", Dtype::U32, ""))]
-    fn test_directory_built_with_other_columns_is_refused(dir: TempDir, #[case] first: Column) {
-        let store = store(&dir);
-        let opened = store.open(&features(5), &columns(), None, at(8)).unwrap();
-        let changed = vec![first, columns().remove(1)];
-
-        let error = store.open(&features(5), &changed, None, at(9)).unwrap_err();
-
-        assert!(matches!(error, Error::ColumnsChanged { path } if path == opened));
-    }
-
-    #[rstest]
-    fn test_directory_holding_another_build_is_refused(dir: TempDir) {
-        let store = store(&dir);
-        let opened = store.open(&features(5), &columns(), None, at(8)).unwrap();
-        let config_path = opened.join("config.json");
-        let edited = fs::read_to_string(&config_path)
+        let modified = fs::metadata(first.join("config.json"))
             .unwrap()
-            .replace(r#""stride": 5"#, r#""stride": 6"#);
-        fs::write(&config_path, edited).unwrap();
+            .modified()
+            .unwrap();
+        assert_eq!(modified, SystemTime::from(at(8)));
+    }
 
-        let error = store
-            .open(&features(5), &columns(), None, at(9))
-            .unwrap_err();
+    #[rstest]
+    fn test_directory_holding_another_config_file_is_refused(dir: TempDir) {
+        let store = store(&dir);
+        let opened = store.open(&features(5)).unwrap();
+        let config_path = opened.join("config.json");
+        fs::write(&config_path, features(6).text()).unwrap();
+
+        let error = store.open(&features(5)).unwrap_err();
 
         assert!(matches!(error, Error::BuildMismatch { path } if path == opened));
+        assert_eq!(store.list(Category::Features).unwrap(), []);
     }
 
     #[rstest]
     fn test_list_returns_builds_oldest_first_and_nothing_else(dir: TempDir) {
         let store = store(&dir);
-        let category_dir = dir.path().join("processed/features");
+        let category_dir = dir.path().join("preprocessed/features");
         for (stride, hour) in [(1, 10), (2, 8), (3, 9)] {
-            store
-                .open(&features(stride), &columns(), None, at(hour))
-                .unwrap();
+            open_at(&store, &features(stride), hour);
         }
         fs::create_dir(category_dir.join("notes")).unwrap();
         fs::create_dir(category_dir.join("0123abcd")).unwrap();
-        fs::create_dir(category_dir.join("ABCDEF01")).unwrap();
         fs::write(category_dir.join("89abcdef"), "not a directory").unwrap();
         fs::create_dir(category_dir.join("deadbeef")).unwrap();
         fs::write(category_dir.join("deadbeef/config.json"), "{}").unwrap();
@@ -417,11 +305,9 @@ mod tests {
     #[rstest]
     fn test_evict_removes_the_oldest_builds_beyond_the_limit(dir: TempDir) {
         let store = store(&dir);
-        let category_dir = dir.path().join("processed/features");
+        let category_dir = dir.path().join("preprocessed/features");
         for stride in 1..=5 {
-            store
-                .open(&features(stride), &columns(), None, at(stride))
-                .unwrap();
+            open_at(&store, &features(stride), stride);
         }
         fs::create_dir(category_dir.join("notes")).unwrap();
         fs::create_dir(category_dir.join("0123abcd")).unwrap();
@@ -442,9 +328,7 @@ mod tests {
     fn test_evict_never_removes_the_current_build(dir: TempDir) {
         let store = store(&dir);
         for stride in 1..=4 {
-            store
-                .open(&features(stride), &columns(), None, at(stride))
-                .unwrap();
+            open_at(&store, &features(stride), stride);
         }
 
         let removed = store.evict(&features(1), 3).unwrap();
@@ -462,10 +346,10 @@ mod tests {
     #[rstest]
     fn test_remove_deletes_the_build_and_tolerates_its_absence(dir: TempDir) {
         let store = store(&dir);
-        let opened = store.open(&features(5), &columns(), None, at(8)).unwrap();
+        let opened = store.open(&features(5)).unwrap();
         fs::create_dir(opened.join("2026-11-05")).unwrap();
         fs::write(opened.join("2026-11-05/00.npy"), "rows").unwrap();
-        store.open(&features(4), &columns(), None, at(9)).unwrap();
+        store.open(&features(4)).unwrap();
 
         store.remove(&features(5)).unwrap();
         store.remove(&features(5)).unwrap();
@@ -493,7 +377,11 @@ mod tests {
 
     #[rstest]
     fn test_save_writes_the_array_and_leaves_no_temporary_file(dir: TempDir) {
-        let mut records = Records::new(&columns()).unwrap();
+        let columns = [
+            Column::new("spread", Dtype::F32),
+            Column::new("imbalance_5", Dtype::F32),
+        ];
+        let mut records = Records::new(&columns).unwrap();
         records.push(|row| {
             row.f32(1.0);
             row.f32(-0.25);

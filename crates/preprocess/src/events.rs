@@ -3,44 +3,41 @@
 use lob_forecasting_core::l4_book::Side;
 
 use crate::{
-    error::Error,
-    npy::{Column, Dtype, Row},
-    spec::{Definition, NoParams},
+    config::Definition,
+    npy::{Dtype, Row},
     stream::{Kind, Step},
 };
 
-/// One or more columns computed from each recorded event.
+/// One column computed from each recorded event.
 pub(crate) trait Field {
-    fn columns(&self) -> Vec<Column>;
+    fn definition(&self) -> Definition;
 
-    /// Writes one value per column for `step`. Called once for every recorded event in replay
+    /// Writes the value of `step`. Called once for every recorded event in replay
     /// order, starting in the hour before the one being built.
     fn write(&mut self, step: &Step, row: &mut Row<'_>);
 }
 
-/// Returns the field `definition` names.
-pub(crate) fn field(definition: &Definition, tick: f64) -> Result<Box<dyn Field>, Error> {
-    let name = definition.name.as_str();
-    let NoParams {} = definition.params_as("event field")?;
-    Ok(match name {
-        "row" => Box::new(RowNumber),
-        "kind" => Box::new(KindCode),
-        "side" => Box::new(SideSign),
-        "depth" => Box::new(Depth { tick }),
-        "size" => Box::new(Size),
-        "gap_ms" => Box::new(Gap { previous_ms: None }),
-        "mid_change" => Box::new(MidChange),
-        "at_best" => Box::new(AtBest),
-        _ => return Err(Error::InvalidSpec(format!("unknown event field {name}"))),
-    })
+/// Returns the fields of an events array in column order, for an instrument whose smallest
+/// price increment is `tick`.
+pub(crate) fn fields(tick: f64) -> Vec<Box<dyn Field>> {
+    vec![
+        Box::new(RowNumber),
+        Box::new(KindCode),
+        Box::new(SideSign),
+        Box::new(Depth { tick }),
+        Box::new(Size),
+        Box::new(Gap { previous_ms: None }),
+        Box::new(MidChange),
+        Box::new(AtBest),
+    ]
 }
 
+/// Row of the event in the L4 diff file of its hour, from 0.
 struct RowNumber;
 
 impl Field for RowNumber {
-    fn columns(&self) -> Vec<Column> {
-        let description = "Row of the event in the L4 diff file of its hour, from 0";
-        vec![Column::new("row", Dtype::U32, description)]
+    fn definition(&self) -> Definition {
+        Definition::new("row", Dtype::U32)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
@@ -48,50 +45,73 @@ impl Field for RowNumber {
     }
 }
 
+/// What the event did to its order: submitted it, canceled it, filled it in part or in full,
+/// or removed it after its last fill.
 struct KindCode;
 
-impl Field for KindCode {
-    fn columns(&self) -> Vec<Column> {
-        let description = "0 order submitted, 1 order canceled, 2 order filled in part or in \
-                           full, 3 order removed after its last fill";
-        vec![Column::new("kind", Dtype::U8, description)]
-    }
-
-    fn write(&mut self, step: &Step, row: &mut Row<'_>) {
-        row.u8(match step.kind {
+impl KindCode {
+    /// Returns the code of `kind` in an events array.
+    const fn code(kind: Kind) -> u8 {
+        match kind {
             Kind::Submit => 0,
             Kind::Cancel => 1,
             Kind::Execute => 2,
             Kind::Clear => 3,
-        });
+        }
     }
 }
 
-struct SideSign;
-
-impl Field for SideSign {
-    fn columns(&self) -> Vec<Column> {
-        let description = "Side the order rests on: +1 bid, -1 ask";
-        vec![Column::new("side", Dtype::I8, description)]
+impl Field for KindCode {
+    fn definition(&self) -> Definition {
+        let values = [
+            ("submit", Kind::Submit),
+            ("cancel", Kind::Cancel),
+            ("execute", Kind::Execute),
+            ("clear", Kind::Clear),
+        ];
+        Definition::new("kind", Dtype::U8)
+            .values(values.map(|(name, kind)| (name, i64::from(Self::code(kind)))))
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
-        row.i8(match step.side {
-            Side::Bid => 1,
-            Side::Ask => -1,
-        });
+        row.u8(Self::code(step.kind));
     }
 }
 
+/// Side the order rests on.
+struct SideSign;
+
+impl SideSign {
+    /// Returns the code of `side` in an events array: its sign in a signed size.
+    const fn code(side: Side) -> i8 {
+        match side {
+            Side::Bid => 1,
+            Side::Ask => -1,
+        }
+    }
+}
+
+impl Field for SideSign {
+    fn definition(&self) -> Definition {
+        let values = [("bid", Side::Bid), ("ask", Side::Ask)];
+        Definition::new("side", Dtype::I8)
+            .values(values.map(|(name, side)| (name, i64::from(Self::code(side)))))
+    }
+
+    fn write(&mut self, step: &Step, row: &mut Row<'_>) {
+        row.i8(Self::code(step.side));
+    }
+}
+
+/// Ticks from the best price of the order's side before the event to the order's price; 0 at
+/// the best price or better.
 struct Depth {
     tick: f64,
 }
 
 impl Field for Depth {
-    fn columns(&self) -> Vec<Column> {
-        let description = "Ticks from the best price of the order's side before the event to \
-                           the order's price; 0 at the best price or better";
-        vec![Column::new("depth", Dtype::F32, description)]
+    fn definition(&self) -> Definition {
+        Definition::new("depth", Dtype::F32)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
@@ -100,13 +120,13 @@ impl Field for Depth {
     }
 }
 
+/// Size submitted, canceled or filled, in units of the instrument; 0 for an order removed
+/// after its last fill.
 struct Size;
 
 impl Field for Size {
-    fn columns(&self) -> Vec<Column> {
-        let description = "Size submitted, canceled or filled, in units of the instrument; 0 \
-                           for kind 3";
-        vec![Column::new("size", Dtype::F32, description)]
+    fn definition(&self) -> Definition {
+        Definition::new("size", Dtype::F32)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
@@ -114,15 +134,15 @@ impl Field for Size {
     }
 }
 
+/// Milliseconds of block time since the recorded event before; 0 within a block, NaN without
+/// an event before.
 struct Gap {
     previous_ms: Option<i64>,
 }
 
 impl Field for Gap {
-    fn columns(&self) -> Vec<Column> {
-        let description = "Milliseconds of block time since the recorded event before; 0 \
-                           within a block, NaN without an event before";
-        vec![Column::new("gap_ms", Dtype::F32, description)]
+    fn definition(&self) -> Definition {
+        Definition::new("gap_ms", Dtype::F32)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
@@ -132,13 +152,12 @@ impl Field for Gap {
     }
 }
 
+/// Mid price after the event minus mid price before it; NaN while a side has no open order.
 struct MidChange;
 
 impl Field for MidChange {
-    fn columns(&self) -> Vec<Column> {
-        let description = "Mid price after the event minus mid price before it; NaN while a \
-                           side has no open order";
-        vec![Column::new("mid_change", Dtype::F32, description)]
+    fn definition(&self) -> Definition {
+        Definition::new("mid_change", Dtype::F32)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
@@ -147,13 +166,13 @@ impl Field for MidChange {
     }
 }
 
+/// 1 when the order's price is the best price its side had before the event, or better; else
+/// 0.
 struct AtBest;
 
 impl Field for AtBest {
-    fn columns(&self) -> Vec<Column> {
-        let description = "1 when the order's price is the best price its side had before the \
-                           event, or better; else 0";
-        vec![Column::new("at_best", Dtype::U8, description)]
+    fn definition(&self) -> Definition {
+        Definition::new("at_best", Dtype::U8)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
@@ -164,32 +183,17 @@ impl Field for AtBest {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use serde_json::json;
 
     use super::*;
     use crate::{
-        npy::Records,
+        config::{Category, Config, testing::grid},
+        npy::{Column, Records},
         stream::{self, Phase, Quote},
     };
 
-    const NAMES: [&str; 8] = [
-        "row",
-        "kind",
-        "side",
-        "depth",
-        "size",
-        "gap_ms",
-        "mid_change",
-        "at_best",
-    ];
-
-    fn definition(name: &str) -> Definition {
-        serde_json::from_value(json!(name)).unwrap()
-    }
-
-    fn fields() -> Vec<Box<dyn Field>> {
-        let fields = NAMES.map(|name| field(&definition(name), 0.5).unwrap());
-        fields.into_iter().collect()
+    fn columns(fields: &[Box<dyn Field>]) -> Vec<Column> {
+        let definitions = fields.iter().map(|field| field.definition());
+        definitions.map(|definition| definition.column).collect()
     }
 
     /// A quote with one unit of size at each best price.
@@ -197,11 +201,10 @@ mod tests {
         stream::testing::quote((bid, 1.0), (ask, 1.0))
     }
 
-    /// The bytes of the rows `fields` write for `steps`.
+    /// The bytes of the rows the fields write for `steps`, with a tick of 0.5.
     fn rows(steps: &[Step]) -> Vec<u8> {
-        let mut fields = fields();
-        let columns: Vec<Column> = fields.iter().flat_map(|field| field.columns()).collect();
-        let mut records = Records::new(&columns).unwrap();
+        let mut fields = fields(0.5);
+        let mut records = Records::new(&columns(&fields)).unwrap();
         for step in steps {
             records.push(|row| fields.iter_mut().for_each(|field| field.write(step, row)));
         }
@@ -223,24 +226,40 @@ mod tests {
 
     #[rstest]
     fn test_fields_write_one_named_column_each() {
-        let columns: Vec<(String, Dtype)> = fields()
-            .iter()
-            .flat_map(|field| field.columns())
+        let columns: Vec<(String, Dtype)> = columns(&fields(1.0))
+            .into_iter()
             .map(|column| (column.name, column.dtype))
             .collect();
 
-        let dtypes = [
-            Dtype::U32,
-            Dtype::U8,
-            Dtype::I8,
-            Dtype::F32,
-            Dtype::F32,
-            Dtype::F32,
-            Dtype::F32,
-            Dtype::U8,
-        ];
-        let expected: Vec<_> = NAMES.map(str::to_owned).into_iter().zip(dtypes).collect();
+        let expected = [
+            ("row", Dtype::U32),
+            ("kind", Dtype::U8),
+            ("side", Dtype::I8),
+            ("depth", Dtype::F32),
+            ("size", Dtype::F32),
+            ("gap_ms", Dtype::F32),
+            ("mid_change", Dtype::F32),
+            ("at_best", Dtype::U8),
+        ]
+        .map(|(name, dtype)| (name.to_owned(), dtype));
         assert_eq!(columns, expected);
+    }
+
+    #[rstest]
+    fn test_coded_fields_name_their_codes() {
+        let text = |name| {
+            let fields = fields(1.0);
+            let coded = fields.iter().map(|field| field.definition());
+            let field: Vec<_> = coded.filter(|field| field.column.name == name).collect();
+            Config::new(Category::Events, "source", 1.0, grid(20, 5), &field)
+                .text()
+                .to_owned()
+        };
+
+        let kinds = r#""values": { "submit": 0, "cancel": 1, "execute": 2, "clear": 3 }"#;
+        assert!(text("kind").contains(kinds));
+        assert!(text("side").contains(r#""values": { "bid": 1, "ask": -1 }"#));
+        assert!(!text("depth").contains("values"));
     }
 
     #[rstest]
@@ -288,22 +307,5 @@ mod tests {
             (13, 1, -1, 0.0, 0.25, 5.0, 0.5, 1),
         ];
         assert_eq!(written, expected.map(row).concat());
-    }
-
-    #[rstest]
-    #[case(json!("queue"), "invalid spec: unknown event field queue")]
-    #[case(
-        json!({ "name": "depth", "params": { "cap": 500 } }),
-        "invalid spec: event field depth: unknown field `cap`, there are no fields"
-    )]
-    fn test_unknown_field_or_parameter_is_refused(
-        #[case] definition: serde_json::Value,
-        #[case] message: &str,
-    ) {
-        let definition: Definition = serde_json::from_value(definition).unwrap();
-
-        let error = field(&definition, 1.0).err().unwrap();
-
-        assert_eq!(error.to_string(), message);
     }
 }

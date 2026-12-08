@@ -7,7 +7,7 @@ use std::{
     io::{self, Write},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::error::Error;
 
@@ -21,7 +21,7 @@ const MAX_HEADER_BYTES: usize = u16::MAX as usize;
 const HEADER_OVERHEAD_BYTES: usize = 160;
 
 /// Element type of a column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Dtype {
     /// Unsigned 8-bit integer.
@@ -47,25 +47,21 @@ impl Dtype {
 }
 
 /// One named column of an array.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
     /// Field name in the array: lowercase ASCII letters, digits and underscores.
     pub name: String,
     /// Element type.
     pub dtype: Dtype,
-    /// Meaning and unit of the values.
-    pub description: String,
 }
 
 impl Column {
     /// Creates a column.
     #[must_use]
-    pub fn new(name: &str, dtype: Dtype, description: &str) -> Self {
+    pub fn new(name: &str, dtype: Dtype) -> Self {
         Self {
             name: name.to_owned(),
             dtype,
-            description: description.to_owned(),
         }
     }
 }
@@ -238,10 +234,10 @@ mod tests {
 
     fn mixed() -> Records {
         Records::new(&[
-            Column::new("row", Dtype::U32, "row number"),
-            Column::new("kind", Dtype::U8, "event kind"),
-            Column::new("side", Dtype::I8, "+1 bid, -1 ask"),
-            Column::new("size", Dtype::F32, "size in BTC"),
+            Column::new("row", Dtype::U32),
+            Column::new("kind", Dtype::U8),
+            Column::new("side", Dtype::I8),
+            Column::new("size", Dtype::F32),
         ])
         .unwrap()
     }
@@ -305,7 +301,7 @@ mod tests {
     #[case(40)]
     fn test_data_starts_at_a_multiple_of_64_bytes(#[case] columns: usize) {
         let columns: Vec<Column> = (0..columns)
-            .map(|index| Column::new(&format!("feature_{index}"), Dtype::F32, ""))
+            .map(|index| Column::new(&format!("feature_{index}"), Dtype::F32))
             .collect();
         let records = Records::new(&columns).unwrap();
 
@@ -329,7 +325,7 @@ mod tests {
     ) {
         let columns: Vec<Column> = names
             .iter()
-            .map(|name| Column::new(name, Dtype::F32, ""))
+            .map(|name| Column::new(name, Dtype::F32))
             .collect();
 
         let error = Records::new(&columns).unwrap_err();
@@ -340,7 +336,7 @@ mod tests {
     #[rstest]
     fn test_columns_that_overflow_the_header_are_refused() {
         let columns: Vec<Column> = (0..3_000)
-            .map(|index| Column::new(&format!("feature_{index}"), Dtype::F32, ""))
+            .map(|index| Column::new(&format!("feature_{index}"), Dtype::F32))
             .collect();
 
         let error = Records::new(&columns).unwrap_err();
