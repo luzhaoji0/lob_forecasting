@@ -9,7 +9,8 @@ use std::{
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use lob_forecasting_oxarchive::{
-    Budget, Client, Credential, Dataset, Entry, Instrument, Plan, Store, pull,
+    Budget, Client, Credential, Dataset, Entry, Instrument, Plan, Replayer, Replays, RetryPolicy,
+    Store, pull,
     verify::{self, CheckpointStatus, FileStatus},
 };
 
@@ -61,9 +62,14 @@ pub(crate) struct PullArgs {
     #[arg(long, required_unless_present = "dry_run")]
     max_credits: Option<u64>,
 
-    /// Number of partitions downloaded at once, at most the plan's concurrent request limit
+    /// Number of partitions downloaded at once over REST, at most the plan's concurrent request
+    /// limit
     #[arg(long, default_value_t = 3)]
     workers: usize,
+
+    /// Number of WebSocket replays of L4 diffs run at once, at most the plan's connection limit
+    #[arg(long, default_value_t = 2)]
+    replays: usize,
 
     /// List the partitions without downloading anything
     #[arg(long)]
@@ -180,16 +186,30 @@ fn run_pull(args: PullArgs) -> anyhow::Result<()> {
     };
 
     let client = client()?;
+    let replayer = Replayer::new(Credential::from_env()?);
+    let replays = Replays {
+        replayer: &replayer,
+        connections: args.replays,
+        retry: RetryPolicy::default(),
+    };
     let budget = Budget::new(max_credits);
     let mut totals = Totals::default();
     let mut on_stored = |entry: &Entry| {
         totals.add(entry);
         println!(
-            "  {}: {} rows, {} bytes, {} pages, {} credits",
+            "  {}: {} rows, {} bytes, {} pages or messages, {} credits",
             entry.path, entry.rows, entry.bytes, entry.pages, entry.credits
         );
     };
-    let result = pull::run(&client, &store, plan, &budget, args.workers, &mut on_stored);
+    let result = pull::run(
+        &client,
+        &replays,
+        &store,
+        plan,
+        &budget,
+        args.workers,
+        &mut on_stored,
+    );
     println!(
         "{} files, {} rows, {} bytes stored; {} of {max_credits} credits spent",
         totals.files,
@@ -318,7 +338,7 @@ mod tests {
             (1_794_268_800_000, 1_794_355_200_000)
         );
         assert_eq!(args.max_credits, Some(500));
-        assert_eq!(args.workers, 3);
+        assert_eq!((args.workers, args.replays), (3, 2));
         assert!(args.target.datasets.is_empty());
         assert!(!args.dry_run);
         assert_eq!(args.target.data_root, None);

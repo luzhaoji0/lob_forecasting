@@ -16,20 +16,25 @@ use crate::{
     writer::{FileSummary, tmp_path},
 };
 
-/// The request that produced a data file, repeated page by page until the window is exhausted.
+/// The request that produced a data file: a REST route repeated page by page until the window is
+/// exhausted, or a WebSocket replay of `channel` over the window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRequest {
-    /// Route template, with `{symbol}` in place of the venue symbol.
+    /// Route template, with `{symbol}` in place of the venue symbol, or the WebSocket path.
     pub route: String,
+    /// WebSocket channel replayed; `None` for a REST route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     /// Venue symbol.
     pub symbol: String,
     /// First millisecond requested.
     pub start_ms: i64,
     /// Last millisecond requested, inclusive.
     pub end_ms: i64,
-    /// Page size.
-    pub limit: u32,
+    /// Page size; `None` for a replay, whose batch size the server chooses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
     /// Value of the `0xArchive-Version` header.
     pub api_version: String,
 }
@@ -53,9 +58,10 @@ pub struct Entry {
     pub block_range: Option<(u64, u64)>,
     /// Request that produced the file.
     pub request: SourceRequest,
-    /// Number of pages fetched.
+    /// Number of pages fetched, or of replay messages received while the file was written.
     pub pages: u32,
-    /// Credits billed for the pages.
+    /// Credits billed for the pages; for a replay, the documented upper bound of one credit per
+    /// message.
     pub credits: u64,
 }
 
@@ -204,7 +210,8 @@ mod tests {
                 symbol: "BTC".to_owned(),
                 start_ms,
                 end_ms: start_ms + 3_599_999,
-                limit: 10_000,
+                channel: None,
+                limit: Some(10_000),
                 api_version: "2026-10-01".to_owned(),
             },
             2,

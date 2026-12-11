@@ -34,6 +34,15 @@ pub enum Error {
         request_id: String,
     },
 
+    /// The WebSocket server answered a replay with an error message.
+    #[error("replay refused: {code}: {message}")]
+    Replay {
+        /// Machine-readable `error_code` of the message.
+        code: String,
+        /// Human-readable message.
+        message: String,
+    },
+
     /// The account has no credits left in the current period.
     #[error("monthly credits exhausted: {used} of {limit} used (request {request_id})")]
     InsufficientCredits {

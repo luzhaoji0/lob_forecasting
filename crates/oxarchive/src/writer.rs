@@ -236,7 +236,7 @@ mod tests {
     }
 
     fn diffs() -> Vec<L4Diff> {
-        rows(include_str!("../test_data/l4_diffs_page.json"))
+        rows(include_str!("../test_data/l4_diffs_batch.json"))
     }
 
     fn read(path: &Path) -> (RecordBatch, ParquetMetaData) {
@@ -376,7 +376,7 @@ mod tests {
                 .iter()
                 .all(|column| matches!(column.compression(), Compression::ZSTD(_)))
         );
-        for name in ["ts_ms", "block_number", "seq", "oid"] {
+        for name in ["ts_ms", "block_number", "oid"] {
             let encodings: Vec<Encoding> = column(name).encodings().collect();
             assert!(encodings.contains(&Encoding::DELTA_BINARY_PACKED), "{name}");
             assert!(!encodings.contains(&Encoding::RLE_DICTIONARY), "{name}");

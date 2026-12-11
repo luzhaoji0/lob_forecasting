@@ -125,7 +125,7 @@ pub struct HourReplay {
     pub partition: Partition,
     /// Diffs read.
     pub diffs: u64,
-    /// Diffs whose `(block_number, seq)` does not exceed that of the diff before.
+    /// Diffs whose block number is below that of the diff before.
     pub out_of_order: u64,
     /// Diffs the replayed book refused, such as an update of an order it does not hold.
     pub rejected: u64,
@@ -172,12 +172,12 @@ pub fn replay(
 
         for diff in diffs {
             let diff = diff?;
-            let key = (diff.block_number, diff.seq);
-            if last_key.is_some_and(|last| key <= last) {
+            let key = diff.block_number;
+            if last_key.is_some_and(|last| key < last) {
                 hour.out_of_order += 1;
             }
             last_key = Some(key);
-            if let Some(pending) = checkpoint.take_if(|pending| key.0 > pending.last_block_number) {
+            if let Some(pending) = checkpoint.take_if(|pending| key > pending.last_block_number) {
                 hour.checkpoint = settle(&pending, &mut book, &checkpoint_path)?;
             }
             if let Some(book) = &mut book
@@ -273,11 +273,10 @@ mod tests {
         Instrument::new("BTC").unwrap()
     }
 
-    fn diff(block_number: u64, seq: u32, oid: u64, change: (DiffType, Option<f64>)) -> L4Diff {
+    fn diff(block_number: u64, oid: u64, change: (DiffType, Option<f64>)) -> L4Diff {
         L4Diff {
             ts_ms: HOUR_15_MS,
             block_number,
-            seq,
             oid,
             user_address: USER.to_owned(),
             coin: "BTC".to_owned(),
@@ -293,8 +292,8 @@ mod tests {
         }
     }
 
-    fn new(block_number: u64, seq: u32, oid: u64, size: f64) -> L4Diff {
-        diff(block_number, seq, oid, (DiffType::New, Some(size)))
+    fn new(block_number: u64, oid: u64, size: f64) -> L4Diff {
+        diff(block_number, oid, (DiffType::New, Some(size)))
     }
 
     fn order(oid: u64, size: f64) -> L4Order {
@@ -368,21 +367,21 @@ mod tests {
                 vec![order(51, 5.0)],
             )],
         );
-        let mut ahead = new(12, 0, 4, 4.0);
+        let mut ahead = new(12, 4, 4.0);
         ahead.insert_before = Some(2);
         store_diffs(
             dir,
             0,
             &[
                 // Already in the checkpoint: applying it again would be refused
-                new(10, 3, 2, 2.0),
-                new(11, 0, 3, 3.0),
-                diff(11, 1, 1, (DiffType::Update, Some(0.5))),
+                new(10, 2, 2.0),
+                new(11, 3, 3.0),
+                diff(11, 1, (DiffType::Update, Some(0.5))),
                 ahead,
-                diff(12, 1, 51, (DiffType::Remove, None)),
+                diff(12, 51, (DiffType::Remove, None)),
             ],
         );
-        store_diffs(dir, 1, &[new(20, 0, 52, 6.0), new(21, 0, 53, 7.0)]);
+        store_diffs(dir, 1, &[new(20, 52, 6.0), new(21, 53, 7.0)]);
         store_checkpoint(dir, 1, &[checkpoint(20, bids, asks)]);
     }
 
@@ -450,12 +449,12 @@ mod tests {
             &dir,
             0,
             &[
-                new(11, 1, 2, 2.0),
-                new(11, 0, 3, 3.0),
-                new(12, 0, 3, 3.0),
-                diff(12, 1, 9, (DiffType::Update, Some(1.0))),
-                diff(12, 2, 9, (DiffType::Remove, None)),
-                diff(12, 3, 4, (DiffType::New, None)),
+                new(12, 2, 2.0),
+                new(11, 3, 3.0),
+                new(12, 3, 3.0),
+                diff(12, 9, (DiffType::Update, Some(1.0))),
+                diff(12, 9, (DiffType::Remove, None)),
+                diff(12, 4, (DiffType::New, None)),
             ],
         );
 
@@ -474,9 +473,9 @@ mod tests {
     #[rstest]
     fn test_hour_without_diffs_restarts_the_replay(dir: TempDir) {
         store_checkpoint(&dir, 0, &[checkpoint(10, vec![order(1, 1.0)], vec![])]);
-        store_diffs(&dir, 0, &[new(11, 0, 2, 2.0)]);
+        store_diffs(&dir, 0, &[new(11, 2, 2.0)]);
         store_checkpoint(&dir, 2, &[checkpoint(30, vec![order(7, 1.0)], vec![])]);
-        store_diffs(&dir, 2, &[new(31, 0, 8, 2.0)]);
+        store_diffs(&dir, 2, &[new(31, 8, 2.0)]);
         store_checkpoint(&dir, 3, &[]);
         store_diffs(&dir, 3, &[]);
 
@@ -504,8 +503,8 @@ mod tests {
     #[rstest]
     fn test_checkpoint_after_the_last_diff_of_its_hour_is_compared(dir: TempDir) {
         store_checkpoint(&dir, 0, &[checkpoint(10, vec![order(1, 1.0)], vec![])]);
-        store_diffs(&dir, 0, &[new(11, 0, 2, 2.0)]);
-        store_diffs(&dir, 1, &[new(12, 0, 3, 3.0)]);
+        store_diffs(&dir, 0, &[new(11, 2, 2.0)]);
+        store_diffs(&dir, 1, &[new(12, 3, 3.0)]);
         let bids = vec![order(1, 1.0), order(2, 2.0), order(3, 3.0)];
         store_checkpoint(&dir, 1, &[checkpoint(12, bids, vec![])]);
 
@@ -518,13 +517,14 @@ mod tests {
         let partition = Partition::containing(Dataset::L4Diffs, HOUR_15_MS).unwrap();
         let data_path = partition.data_path(&instrument());
         let mut writer = TableWriter::create(&dir.path().join(&data_path)).unwrap();
-        writer.write(&[new(11, 0, 2, 2.0)]).unwrap();
+        writer.write(&[new(11, 2, 2.0)]).unwrap();
         let request = SourceRequest {
             route: "/v1/hyperliquid/orderbook/{symbol}/l4/diffs".to_owned(),
             symbol: "BTC".to_owned(),
             start_ms: HOUR_15_MS,
             end_ms: HOUR_15_MS + HOUR_MS - 1,
-            limit: 10_000,
+            channel: None,
+            limit: Some(10_000),
             api_version: "2026-10-01".to_owned(),
         };
         Entry::new(data_path, writer.finish().unwrap(), request, 1, 1)

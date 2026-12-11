@@ -1,4 +1,4 @@
-//! 0xArchive REST client and Parquet store for Hyperliquid perpetual market data.
+//! 0xArchive REST and WebSocket replay clients and Parquet store for Hyperliquid perpetual market data.
 
 #![deny(unsafe_code)]
 #![deny(missing_debug_implementations)]
@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod models;
 pub mod pull;
 pub mod reader;
+pub mod replay;
 pub mod table;
 pub mod verify;
 pub mod writer;
@@ -21,7 +22,8 @@ pub use crate::{
     error::Error,
     layout::{Dataset, Instrument, Partition},
     manifest::{Entry, Manifest, SourceRequest},
-    pull::{Budget, Plan, Store},
+    pull::{Budget, Plan, Replays, Store},
+    replay::Replayer,
     table::Table,
     writer::{FileSummary, TableWriter},
 };

@@ -1,0 +1,56 @@
+{
+  "type": "l4_batch",
+  "channel": "l4_diffs",
+  "coin": "BTC",
+  "symbol": "BTC",
+  "data": [
+    {
+      "bn": 1216267659,
+      "coin": "BTC",
+      "dt": "new",
+      "exchange": "hl",
+      "oid": 600702617752,
+      "px": 74387.0,
+      "side": "B",
+      "sz": 0.09224,
+      "ts": 1794322800020,
+      "user": "0x023a3d058020fb76cca98f01b3c48c8938a22355"
+    },
+    {
+      "bn": 1216267659,
+      "coin": "BTC",
+      "dt": "new",
+      "exchange": "hl",
+      "oid": 600702617756,
+      "px": 74385.0,
+      "side": "B",
+      "sz": 0.09366,
+      "ts": 1794322800020,
+      "user": "0x023a3d058020fb76cca98f01b3c48c8938a22355"
+    },
+    {
+      "bn": 1216267659,
+      "coin": "BTC",
+      "dt": "remove",
+      "exchange": "hl",
+      "oid": 600702557313,
+      "px": 74411.0,
+      "side": "A",
+      "ts": 1794322800020,
+      "user": "0x6978e7917dffd1f1815c858ca1528e51a3af1cb5"
+    },
+    {
+      "bn": 1215719114,
+      "coin": "BTC",
+      "dt": "new",
+      "exchange": "hl",
+      "insertBefore": 600206125562,
+      "oid": 600206126524,
+      "px": 74542.0,
+      "side": "B",
+      "sz": 1.15414,
+      "ts": 1794283202456,
+      "user": "0x63f6411ca61733af716c9a50a56a84ea38a0af59"
+    }
+  ]
+}

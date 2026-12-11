@@ -522,7 +522,6 @@ pub(crate) mod testing {
         L4Diff {
             ts_ms: HOUR_MS_15 + hour * HOUR_MS + i64::from(block),
             block_number: u64::from(block),
-            seq: 0,
             oid,
             user_address: USER.to_owned(),
             coin: "BTC".to_owned(),

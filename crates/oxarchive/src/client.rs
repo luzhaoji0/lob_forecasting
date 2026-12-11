@@ -19,6 +19,10 @@ pub const API_VERSION: &str = "2026-10-01";
 const USAGE_PATH: &str = "/v1/account/usage";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+// A page starts arriving within about a second, but some requests are never answered; they are
+// abandoned and retried after this wait instead of holding a worker for `REQUEST_TIMEOUT`
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
 // A full L4 checkpoint is about 12 MiB of JSON and a full page of trades about 24 MiB
 const MAX_BODY_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -76,12 +80,14 @@ pub struct UreqTransport {
 }
 
 impl UreqTransport {
-    /// Creates a transport whose requests time out after `timeout`, connection to last byte.
+    /// Creates a transport whose requests time out after `timeout`, connection to last byte, or
+    /// after `response_timeout` from the request being sent to the response headers arriving.
     #[must_use]
-    pub fn new(timeout: Duration) -> Self {
+    pub fn new(timeout: Duration, response_timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(timeout))
+            .timeout_recv_response(Some(response_timeout))
             .build();
         Self {
             agent: config.into(),
@@ -142,7 +148,7 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    fn backoff(&self, attempt: u32) -> Duration {
+    pub(crate) fn backoff(&self, attempt: u32) -> Duration {
         let doublings = attempt.saturating_sub(1).min(MAX_BACKOFF_DOUBLINGS);
         self.base_delay
             .saturating_mul(1 << doublings)
@@ -235,7 +241,10 @@ impl Client<UreqTransport> {
     /// Creates a client for the production API.
     #[must_use]
     pub fn new(credential: Credential) -> Self {
-        Self::with_transport(UreqTransport::new(REQUEST_TIMEOUT), credential)
+        Self::with_transport(
+            UreqTransport::new(REQUEST_TIMEOUT, RESPONSE_TIMEOUT),
+            credential,
+        )
     }
 }
 
@@ -544,9 +553,9 @@ mod tests {
     use rstest::rstest;
 
     use super::{testing::*, *};
-    use crate::models::{FundingRate, L4Checkpoint, L4Diff, OpenInterest, Trade};
+    use crate::models::{FundingRate, L4Checkpoint, OpenInterest, Trade};
 
-    const DIFFS: &str = include_str!("../test_data/l4_diffs_page.json");
+    const TRADES: &str = include_str!("../test_data/trades_page.json");
     const OPEN_INTEREST: &str = include_str!("../test_data/open_interest_page.json");
     const RATE_LIMITED: &str = include_str!("../test_data/error_rate_limited.json");
     const WINDOW: TimeWindow = TimeWindow {
@@ -573,18 +582,16 @@ mod tests {
 
     #[rstest]
     fn test_page_sends_key_version_and_window() {
-        let transport = FakeTransport::default().respond(200, DIFFS);
+        let transport = FakeTransport::default().respond(200, TRADES);
 
         client(&transport)
-            .page::<L4Diff>("BTC", &FIRST_PAGE)
+            .page::<Trade>("BTC", &FIRST_PAGE)
             .unwrap();
 
         assert_eq!(
             transport.urls(),
-            [
-                "https://api.0xarchive.io/v1/hyperliquid/orderbook/BTC/l4/diffs\
-              ?start=1794322800000&end=1794326399999&limit=10000"
-            ]
+            ["https://api.0xarchive.io/v1/hyperliquid/trades/BTC\
+              ?start=1794322800000&end=1794326399999&limit=10000"]
         );
         assert_eq!(
             transport.headers(0),
@@ -597,27 +604,24 @@ mod tests {
 
     #[rstest]
     fn test_page_encodes_symbol_and_cursor() {
-        let transport = FakeTransport::default().respond(200, DIFFS);
+        let transport = FakeTransport::default().respond(200, TRADES);
         let query = PageQuery {
             cursor: Some("a+b/c=="),
             ..FIRST_PAGE
         };
 
         client(&transport)
-            .page::<L4Diff>("xyz:TSLA", &query)
+            .page::<Trade>("xyz:TSLA", &query)
             .unwrap();
 
         assert_eq!(
             transport.urls(),
-            [
-                "https://api.0xarchive.io/v1/hyperliquid/orderbook/xyz%3ATSLA/l4/diffs\
-              ?start=1794322800000&end=1794326399999&limit=10000&cursor=a%2Bb%2Fc%3D%3D"
-            ]
+            ["https://api.0xarchive.io/v1/hyperliquid/trades/xyz%3ATSLA\
+              ?start=1794322800000&end=1794326399999&limit=10000&cursor=a%2Bb%2Fc%3D%3D"]
         );
     }
 
     #[rstest]
-    #[case::l4_diffs("/v1/hyperliquid/orderbook/BTC/l4/diffs", L4Diff::ROUTE)]
     #[case::l4_checkpoints("/v1/hyperliquid/orderbook/BTC/l4/history", L4Checkpoint::ROUTE)]
     #[case::trades("/v1/hyperliquid/trades/BTC", Trade::ROUTE)]
     #[case::funding("/v1/hyperliquid/funding/BTC", FundingRate::ROUTE)]
@@ -634,15 +638,15 @@ mod tests {
             ("x-credits-remaining", "149930"),
             ("x-credits-reset", "1798761600"),
         ];
-        let transport = FakeTransport::default().respond_with_headers(200, &headers, DIFFS);
+        let transport = FakeTransport::default().respond_with_headers(200, &headers, TRADES);
 
         let page = client(&transport)
-            .page::<L4Diff>("BTC", &FIRST_PAGE)
+            .page::<Trade>("BTC", &FIRST_PAGE)
             .unwrap();
 
-        assert_eq!(page.rows.len(), 4);
+        assert_eq!(page.rows.len(), 3);
         assert_eq!(page.next_cursor.as_deref(), Some("cursor-2"));
-        assert_eq!(page.request_id, "91096373-a37a-4adc-bcf2-458b8f11636d");
+        assert_eq!(page.request_id, "68dd5180-f790-4a49-a73d-6218fddc80cf");
         assert_eq!(
             page.credits,
             Some(CreditStatus {
@@ -670,11 +674,11 @@ mod tests {
 
     #[rstest]
     #[case(1, 1)]
-    #[case(5_000, 1)]
-    #[case(5_001, 2)]
-    #[case(10_000, 2)]
+    #[case(1_000, 1)]
+    #[case(1_001, 2)]
+    #[case(50_000, 50)]
     fn test_billed_credits_round_up_per_page(#[case] rows: usize, #[case] credits: u64) {
-        let row = serde_json::from_str::<Envelope<L4Diff>>(DIFFS)
+        let row = serde_json::from_str::<Envelope<Trade>>(TRADES)
             .unwrap()
             .data
             .swap_remove(0);
@@ -702,11 +706,11 @@ mod tests {
 
     #[rstest]
     fn test_count_mismatch_is_a_protocol_error() {
-        let body = DIFFS.replace("\"count\": 4", "\"count\": 5");
+        let body = TRADES.replace("\"count\": 3", "\"count\": 4");
         let transport = FakeTransport::default().respond(200, &body);
 
         let error = client(&transport)
-            .page::<L4Diff>("BTC", &FIRST_PAGE)
+            .page::<Trade>("BTC", &FIRST_PAGE)
             .unwrap_err();
 
         assert!(matches!(
@@ -720,11 +724,11 @@ mod tests {
 
     #[rstest]
     fn test_has_more_without_cursor_is_a_protocol_error() {
-        let body = DIFFS.replace("\"next_cursor\": \"cursor-2\",", "");
+        let body = TRADES.replace("\"next_cursor\": \"cursor-2\",", "");
         let transport = FakeTransport::default().respond(200, &body);
 
         let error = client(&transport)
-            .page::<L4Diff>("BTC", &FIRST_PAGE)
+            .page::<Trade>("BTC", &FIRST_PAGE)
             .unwrap_err();
 
         assert!(matches!(
@@ -738,14 +742,14 @@ mod tests {
 
     #[rstest]
     fn test_unexpected_record_shape_is_a_decode_error() {
-        let transport = FakeTransport::default().respond(200, DIFFS);
+        let transport = FakeTransport::default().respond(200, TRADES);
 
         let error = client(&transport)
-            .page::<Trade>("BTC", &FIRST_PAGE)
+            .page::<OpenInterest>("BTC", &FIRST_PAGE)
             .unwrap_err();
 
         assert!(
-            matches!(error, Error::Decode { path, .. } if path == "/v1/hyperliquid/trades/BTC")
+            matches!(error, Error::Decode { path, .. } if path == "/v1/hyperliquid/openinterest/BTC")
         );
     }
 
@@ -753,12 +757,12 @@ mod tests {
     fn test_rate_limit_waits_for_the_server_delay() {
         let transport = FakeTransport::default()
             .respond(429, RATE_LIMITED)
-            .respond(200, DIFFS);
+            .respond(200, TRADES);
         let client = client(&transport).with_sleep(record_sleep);
 
-        let page = client.page::<L4Diff>("BTC", &FIRST_PAGE).unwrap();
+        let page = client.page::<Trade>("BTC", &FIRST_PAGE).unwrap();
 
-        assert_eq!(page.rows.len(), 4);
+        assert_eq!(page.rows.len(), 3);
         assert_eq!(recorded_sleeps(), [Duration::from_secs(2)]);
         assert_eq!(transport.urls().len(), 2);
     }
@@ -767,10 +771,10 @@ mod tests {
     fn test_unavailable_waits_for_the_retry_after_header() {
         let transport = FakeTransport::default()
             .respond_with_headers(503, &[("Retry-After", "7")], "upstream unavailable")
-            .respond(200, DIFFS);
+            .respond(200, TRADES);
         let client = client(&transport).with_sleep(record_sleep);
 
-        client.page::<L4Diff>("BTC", &FIRST_PAGE).unwrap();
+        client.page::<Trade>("BTC", &FIRST_PAGE).unwrap();
 
         assert_eq!(recorded_sleeps(), [Duration::from_secs(7)]);
     }
@@ -791,7 +795,7 @@ mod tests {
             .with_retry(retry)
             .with_sleep(record_sleep);
 
-        let error = client.page::<L4Diff>("BTC", &FIRST_PAGE).unwrap_err();
+        let error = client.page::<Trade>("BTC", &FIRST_PAGE).unwrap_err();
 
         let Error::RetriesExhausted { attempts: 4, last } = error else {
             panic!("unexpected error: {error}");
@@ -813,7 +817,7 @@ mod tests {
         let transport = FakeTransport::default().respond(429, body);
 
         let error = client(&transport)
-            .page::<L4Diff>("BTC", &FIRST_PAGE)
+            .page::<Trade>("BTC", &FIRST_PAGE)
             .unwrap_err();
 
         assert!(matches!(
@@ -833,7 +837,7 @@ mod tests {
         let transport = FakeTransport::default().respond(400, body);
 
         let error = client(&transport)
-            .page::<L4Diff>("BTC", &FIRST_PAGE)
+            .page::<Trade>("BTC", &FIRST_PAGE)
             .unwrap_err();
 
         assert_eq!(
@@ -853,7 +857,7 @@ mod tests {
         );
 
         let error = client(&transport)
-            .page::<L4Diff>("BTC", &FIRST_PAGE)
+            .page::<Trade>("BTC", &FIRST_PAGE)
             .unwrap_err();
 
         assert_eq!(

@@ -7,14 +7,14 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array,
 };
 use arrow_schema::{Field, Schema};
 
-use crate::models::{FundingRate, L4Checkpoint, L4Diff, L4Order, OpenInterest, PagedRow, Trade};
+use crate::models::{FundingRate, L4Checkpoint, L4Diff, L4Order, OpenInterest, Trade};
 
 /// A record type stored as a Parquet table.
-pub trait Table: PagedRow {
+pub trait Table: Sized {
     /// Returns the columns of `records` in file order, all of one length.
     ///
     /// Rows keep the order of `records`. An empty slice yields empty columns of the stored types.
@@ -70,10 +70,6 @@ impl Column {
         Self::required(name, UInt64Array::from_iter_values(rows.iter().map(get)))
     }
 
-    fn u32<T>(name: &'static str, rows: &[T], get: impl Fn(&T) -> u32) -> Self {
-        Self::required(name, UInt32Array::from_iter_values(rows.iter().map(get)))
-    }
-
     fn f64<T>(name: &'static str, rows: &[T], get: impl Fn(&T) -> f64) -> Self {
         Self::required(name, Float64Array::from_iter_values(rows.iter().map(get)))
     }
@@ -122,7 +118,6 @@ impl Table for L4Diff {
         vec![
             Column::i64("ts_ms", records, |r| r.ts_ms).delta(),
             Column::u64("block_number", records, |r| r.block_number).delta(),
-            Column::u32("seq", records, |r| r.seq).delta(),
             Column::u64("oid", records, |r| r.oid).delta(),
             Column::str("user_address", records, |r| &r.user_address),
             Column::str("coin", records, |r| &r.coin),
@@ -289,7 +284,7 @@ mod tests {
 
     #[rstest]
     fn test_l4_diff_columns_keep_values_and_nulls() {
-        let diffs: Vec<L4Diff> = rows(include_str!("../test_data/l4_diffs_page.json"));
+        let diffs: Vec<L4Diff> = rows(include_str!("../test_data/l4_diffs_batch.json"));
 
         let columns = L4Diff::columns(&diffs);
 
@@ -299,7 +294,6 @@ mod tests {
             [
                 "ts_ms",
                 "block_number",
-                "seq",
                 "oid",
                 "user_address",
                 "coin",

@@ -13,14 +13,33 @@ use std::{
 };
 
 use crate::{
-    client::{API_VERSION, Client, PageQuery, Transport},
+    client::{API_VERSION, Client, PageQuery, RetryPolicy, TimeWindow, Transport},
     error::Error,
     layout::{Dataset, Instrument, Partition},
     manifest::{Entry, Manifest, SourceRequest},
-    models::{FundingRate, L4Checkpoint, L4Diff, OpenInterest, Trade},
+    models::{FundingRate, L4Checkpoint, L4Diff, OpenInterest, PagedRow, Trade},
+    replay::{Delivery, L4_DIFFS_CHANNEL, Replayer, WEBSOCKET_PATH},
     table::Table,
     writer::{TableWriter, tmp_path},
 };
+
+// Consecutive hours of L4 diffs covered by one replay: long enough that the start snapshot of a
+// few seconds is a small share, short enough to share a pull evenly between connections
+const REPLAY_HOURS: usize = 6;
+
+type Stored = (Partition, Result<Entry, Error>);
+
+/// WebSocket replays that download the L4 diffs of a pull in place of the REST route.
+#[derive(Clone, Copy, Debug)]
+pub struct Replays<'a> {
+    /// Client for the replays.
+    pub replayer: &'a Replayer,
+    /// Replays run at once, at most the plan's WebSocket connection limit.
+    pub connections: usize,
+    /// Attempts and delays for a replay whose connection fails; finished hours are kept and the
+    /// replay restarts at the first unfinished one.
+    pub retry: RetryPolicy,
+}
 
 /// Where data files and manifests are kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,19 +188,24 @@ impl Plan {
     }
 }
 
-/// Downloads the pending partitions of `plan` on up to `workers` threads.
+/// Downloads the L4 diffs of `plan` on up to `replays.connections` WebSocket replays and its
+/// other pending partitions on up to `workers` REST threads, at the same time.
 ///
 /// Each partition is written to its data file and then recorded in its manifest, which is saved
 /// before `on_stored` is called with the new entry. After the first failure no further partition
-/// is started; partitions already in flight run to their end.
+/// or replay is started; those already in flight run to their end.
+///
+/// A replay is billed per message, which is known only on arrival, so the cap can be exceeded by
+/// the messages of the replays in flight when it is reached.
 ///
 /// # Errors
 ///
-/// Returns the first failure: a request that failed, a response that broke the paging contract,
-/// a file that could not be written, or [`Error::CreditCapReached`] when `budget` cannot cover
-/// the next page.
+/// Returns the first failure: a request or replay that failed, a response that broke the paging
+/// or replay contract, a file that could not be written, or [`Error::CreditCapReached`] when
+/// `budget` cannot cover the next page or message.
 pub fn run<T: Transport>(
     client: &Client<T>,
+    replays: &Replays<'_>,
     store: &Store,
     plan: Plan,
     budget: &Budget,
@@ -194,12 +218,32 @@ pub fn run<T: Transport>(
         mut manifests,
         ..
     } = plan;
+    let (replayed, pending): (Vec<Partition>, Vec<Partition>) = pending
+        .into_iter()
+        .partition(|partition| partition.dataset() == Dataset::L4Diffs);
+    let runs = consecutive_runs(&replayed);
     let next = AtomicUsize::new(0);
+    let next_run = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let mut first_error = None;
 
     thread::scope(|scope| {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel::<Stored>();
+        for _ in 0..replays.connections.clamp(1, runs.len().max(1)) {
+            let sender = sender.clone();
+            let (instrument, runs, next_run, failed) = (&instrument, &runs, &next_run, &failed);
+            scope.spawn(move || {
+                while !failed.load(Ordering::Relaxed) {
+                    let Some(hours) = runs.get(next_run.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    let job = ReplayJob::new(&store.data_root, instrument, hours, budget);
+                    if !job.run(replays, &sender) {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
         for _ in 0..workers.clamp(1, pending.len().max(1)) {
             let sender = sender.clone();
             let (instrument, pending, next, failed) = (&instrument, &pending, &next, &failed);
@@ -238,6 +282,177 @@ pub fn run<T: Transport>(
     first_error.map_or(Ok(()), Err)
 }
 
+fn consecutive_runs(hours: &[Partition]) -> Vec<Vec<Partition>> {
+    let mut runs: Vec<Vec<Partition>> = Vec::new();
+    for &hour in hours {
+        match runs.last_mut() {
+            Some(run)
+                if run.len() < REPLAY_HOURS
+                    && run
+                        .last()
+                        .is_some_and(|last| last.end_ms() == hour.start_ms()) =>
+            {
+                run.push(hour);
+            }
+            _ => runs.push(vec![hour]),
+        }
+    }
+    runs
+}
+
+struct HourFile {
+    data_path: String,
+    file_path: PathBuf,
+    writer: TableWriter<L4Diff>,
+    messages: u32,
+}
+
+/// The replays of a run of consecutive hours of L4 diffs, one data file per hour.
+struct ReplayJob<'a> {
+    data_root: &'a Path,
+    instrument: &'a Instrument,
+    hours: &'a [Partition],
+    budget: &'a Budget,
+    /// Index in `hours` of the hour being written.
+    next: usize,
+    file: Option<HourFile>,
+    request: SourceRequest,
+}
+
+impl<'a> ReplayJob<'a> {
+    fn new(
+        data_root: &'a Path,
+        instrument: &'a Instrument,
+        hours: &'a [Partition],
+        budget: &'a Budget,
+    ) -> Self {
+        Self {
+            data_root,
+            instrument,
+            hours,
+            budget,
+            next: 0,
+            file: None,
+            request: SourceRequest {
+                route: WEBSOCKET_PATH.to_owned(),
+                channel: Some(L4_DIFFS_CHANNEL.to_owned()),
+                symbol: instrument.symbol().to_owned(),
+                start_ms: 0,
+                end_ms: 0,
+                limit: None,
+                api_version: API_VERSION.to_owned(),
+            },
+        }
+    }
+
+    /// Replays every hour, sending each finished one; returns whether all of them were stored.
+    fn run(mut self, replays: &Replays<'_>, sender: &mpsc::Sender<Stored>) -> bool {
+        let mut attempt = 1;
+        loop {
+            let Some(&first) = self.hours.get(self.next) else {
+                return true;
+            };
+            let window = TimeWindow {
+                start_ms: first.start_ms(),
+                end_ms: self.hours[self.hours.len() - 1].end_ms() - 1,
+            };
+            self.request.start_ms = window.start_ms;
+            self.request.end_ms = window.end_ms;
+            let symbol = self.instrument.symbol();
+            let result = replays
+                .replayer
+                .replay(symbol, window, &mut |delivery| {
+                    self.deliver(delivery, sender)
+                })
+                .and_then(|()| {
+                    while self.next < self.hours.len() {
+                        self.finish_hour(sender)?;
+                    }
+                    Ok(())
+                });
+            let Err(e) = result else {
+                return true;
+            };
+            if let Some(file) = self.file.take() {
+                // The temporary file is only a leftover; failing to remove it must not hide `e`
+                fs::remove_file(tmp_path(&file.file_path)).ok();
+            }
+            if matches!(e, Error::Transport(_)) && attempt < replays.retry.max_attempts {
+                thread::sleep(replays.retry.backoff(attempt));
+                attempt += 1;
+                continue;
+            }
+            let failed = self.hours[self.next.min(self.hours.len() - 1)];
+            sender.send((failed, Err(e))).ok();
+            return false;
+        }
+    }
+
+    fn deliver(&mut self, delivery: Delivery, sender: &mpsc::Sender<Stored>) -> Result<(), Error> {
+        self.budget.reserve(1)?;
+        self.budget.settle(1, 1);
+        self.file()?.messages += 1;
+        let Delivery::Diffs(diffs) = delivery else {
+            return Ok(());
+        };
+        let mut rest = diffs.as_slice();
+        while let Some(diff) = rest.first() {
+            let hour_end = self.hours[self.next].end_ms();
+            if diff.ts_ms >= hour_end {
+                self.finish_hour(sender)?;
+                if self.next == self.hours.len() {
+                    return Err(Error::Protocol {
+                        path: WEBSOCKET_PATH.to_owned(),
+                        reason: "record outside the requested window",
+                        request_id: String::new(),
+                    });
+                }
+                continue;
+            }
+            let inside = rest.partition_point(|diff| diff.ts_ms < hour_end);
+            self.file()?.writer.write(&rest[..inside])?;
+            rest = &rest[inside..];
+        }
+        Ok(())
+    }
+
+    fn file(&mut self) -> Result<&mut HourFile, Error> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => self.open()?,
+        };
+        Ok(self.file.insert(file))
+    }
+
+    fn open(&self) -> Result<HourFile, Error> {
+        let data_path = self.hours[self.next].data_path(self.instrument);
+        let file_path = self.data_root.join(&data_path);
+        Ok(HourFile {
+            writer: TableWriter::create(&file_path)?,
+            data_path,
+            file_path,
+            messages: 0,
+        })
+    }
+
+    fn finish_hour(&mut self, sender: &mpsc::Sender<Stored>) -> Result<(), Error> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => self.open()?,
+        };
+        let entry = Entry::new(
+            file.data_path,
+            file.writer.finish()?,
+            self.request.clone(),
+            file.messages,
+            u64::from(file.messages),
+        );
+        sender.send((self.hours[self.next], Ok(entry))).ok();
+        self.next += 1;
+        Ok(())
+    }
+}
+
 fn record(
     manifests: &mut BTreeMap<String, Manifest>,
     manifest_root: &Path,
@@ -270,7 +485,8 @@ fn fetch<T: Transport>(
         budget,
     };
     match partition.dataset() {
-        Dataset::L4Diffs => job.download::<L4Diff, T>(client, Paging::All),
+        // `run` hands every partition of L4 diffs to a replay, never to this function
+        Dataset::L4Diffs => unreachable!("L4 diffs are replayed, not paged"),
         Dataset::L4Checkpoints => job.download::<L4Checkpoint, T>(client, Paging::FirstRecord),
         Dataset::Trades => job.download::<Trade, T>(client, Paging::All),
         Dataset::Funding => job.download::<FundingRate, T>(client, Paging::All),
@@ -294,7 +510,7 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    fn download<R: Table, T: Transport>(
+    fn download<R: Table + PagedRow, T: Transport>(
         &self,
         client: &Client<T>,
         paging: Paging,
@@ -309,7 +525,7 @@ impl Job<'_> {
         result
     }
 
-    fn stream<R: Table, T: Transport>(
+    fn stream<R: Table + PagedRow, T: Transport>(
         &self,
         client: &Client<T>,
         paging: Paging,
@@ -373,9 +589,10 @@ impl Job<'_> {
         let request = SourceRequest {
             route: R::ROUTE.to_owned(),
             symbol: symbol.to_owned(),
+            channel: None,
             start_ms: window.start_ms,
             end_ms: window.end_ms,
-            limit,
+            limit: Some(limit),
             api_version: API_VERSION.to_owned(),
         };
         Ok(Entry::new(
@@ -398,12 +615,17 @@ mod tests {
     use crate::{
         client::testing::{FakeTransport, client},
         layout::{DAY_MS, HOUR_MS},
+        replay::testing::{FakeConnector, batch, completed, replayer, snapshot, started},
     };
 
     // 2026-11-10T15:00:00Z
     const HOUR_15_MS: i64 = 1_794_322_800_000;
+    // 2026-11-10T00:00:00Z
+    const DAY_10_MS: i64 = HOUR_15_MS - 15 * HOUR_MS;
     const NOW_MS: i64 = HOUR_15_MS + 30 * DAY_MS;
     const DIFFS_15: &str = "0xarchive/hyperliquid/perp/BTC-USD/l4_book/diffs/2026-11-10/15.parquet";
+    const TRADES_10: &str = "0xarchive/hyperliquid/perp/BTC-USD/trades/2026-11-10.parquet";
+    const TRADES_MANIFEST: &str = "0xarchive/hyperliquid/perp/BTC-USD/trades/2026-11.jsonl";
 
     #[fixture]
     fn dir() -> TempDir {
@@ -442,19 +664,27 @@ mod tests {
         .to_string()
     }
 
-    fn diff(timestamp: &str, block_number: u64) -> Value {
+    fn trade(timestamp: &str) -> Value {
         json!({
-            "timestamp": timestamp,
-            "block_number": block_number,
-            "seq": 0,
-            "oid": block_number + 1_000,
-            "user_address": "0x023a3d058020fb76cca98f01b3c48c8938a22355",
             "coin": "BTC",
+            "symbol": "BTC",
             "side": "B",
-            "price": 74387.0,
-            "diff_type": "new",
-            "new_size": 0.5,
+            "price": "74388",
+            "size": "0.01011",
+            "timestamp": timestamp,
         })
+    }
+
+    fn no_replays(replayer: &Replayer) -> Replays<'_> {
+        Replays {
+            replayer,
+            connections: 1,
+            retry: RetryPolicy {
+                max_attempts: 2,
+                base_delay: std::time::Duration::ZERO,
+                max_delay: std::time::Duration::ZERO,
+            },
+        }
     }
 
     fn pull(transport: &FakeTransport, store: &Store, plan: Plan, cap: u64) -> Vec<Entry> {
@@ -468,10 +698,12 @@ mod tests {
         budget: &Budget,
         workers: usize,
     ) -> Result<Vec<Entry>, Error> {
+        let replayer = replayer(FakeConnector::default());
         let mut stored = Vec::new();
         let mut on_stored = |entry: &Entry| stored.push(entry.clone());
         run(
             &client(transport),
+            &no_replays(&replayer),
             store,
             plan,
             budget,
@@ -545,44 +777,45 @@ mod tests {
     #[rstest]
     fn test_pages_are_followed_by_cursor_into_one_file(dir: TempDir) {
         let store = store(&dir);
-        let first = page(&[diff("2026-11-10T15:00:00.020Z", 100)], Some("cursor 2"));
-        let second = page(&[diff("2026-11-10T15:59:59.999Z", 101)], None);
+        let first = page(&[trade("2026-11-10T00:00:00.020Z")], Some("cursor 2"));
+        let second = page(&[trade("2026-11-10T23:59:59.999Z")], None);
         let transport = FakeTransport::default()
             .respond(200, &first)
             .respond(200, &second);
-        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
+        let plan = plan(&store, &[Dataset::Trades], HOUR_15_MS..HOUR_15_MS + 1);
 
         let stored = pull(&transport, &store, plan, 100);
 
         let urls = transport.urls();
         assert_eq!(urls.len(), 2);
         assert!(urls[0].ends_with(
-            "/v1/hyperliquid/orderbook/BTC/l4/diffs?start=1794322800000&end=1794326399999&limit=10000"
+            "/v1/hyperliquid/trades/BTC?start=1794268800000&end=1794355199999&limit=50000"
         ));
-        assert!(urls[1].ends_with("&limit=10000&cursor=cursor%202"));
+        assert!(urls[1].ends_with("&limit=50000&cursor=cursor%202"));
         let entry = &stored[0];
         assert_eq!(stored.len(), 1);
-        assert_eq!(entry.path, DIFFS_15);
+        assert_eq!(entry.path, TRADES_10);
         assert_eq!((entry.rows, entry.pages, entry.credits), (2, 2, 2));
         assert_eq!(
             entry.ts_ms_range,
-            Some((HOUR_15_MS + 20, HOUR_15_MS + HOUR_MS - 1))
+            Some((DAY_10_MS + 20, DAY_10_MS + DAY_MS - 1))
         );
-        assert_eq!(entry.block_range, Some((100, 101)));
+        assert_eq!(entry.block_range, None);
         assert_eq!(
             entry.request,
             SourceRequest {
-                route: "/v1/hyperliquid/orderbook/{symbol}/l4/diffs".to_owned(),
+                route: "/v1/hyperliquid/trades/{symbol}".to_owned(),
                 symbol: "BTC".to_owned(),
-                start_ms: HOUR_15_MS,
-                end_ms: HOUR_15_MS + HOUR_MS - 1,
-                limit: 10_000,
+                start_ms: DAY_10_MS,
+                end_ms: DAY_10_MS + DAY_MS - 1,
+                channel: None,
+                limit: Some(50_000),
                 api_version: "2026-10-01".to_owned(),
             }
         );
-        assert_eq!(files(&store.data_root), [DIFFS_15]);
+        assert_eq!(files(&store.data_root), [TRADES_10]);
         assert_eq!(
-            fs::metadata(store.data_root.join(DIFFS_15)).unwrap().len(),
+            fs::metadata(store.data_root.join(TRADES_10)).unwrap().len(),
             entry.bytes
         );
     }
@@ -591,13 +824,12 @@ mod tests {
     fn test_stored_partition_is_recorded_in_its_monthly_manifest(dir: TempDir) {
         let store = store(&dir);
         let transport = FakeTransport::default().respond(200, &page(&[], None));
-        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
+        let plan = plan(&store, &[Dataset::Trades], HOUR_15_MS..HOUR_15_MS + 1);
 
         let stored = pull(&transport, &store, plan, 100);
 
-        let manifest_path = "0xarchive/hyperliquid/perp/BTC-USD/l4_book/diffs/2026-11.jsonl";
-        assert_eq!(files(&store.manifest_root), [manifest_path]);
-        let manifest = Manifest::load(&store.manifest_root.join(manifest_path)).unwrap();
+        assert_eq!(files(&store.manifest_root), [TRADES_MANIFEST]);
+        let manifest = Manifest::load(&store.manifest_root.join(TRADES_MANIFEST)).unwrap();
         assert_eq!(manifest.entries().collect::<Vec<_>>(), [&stored[0]]);
         assert_eq!((stored[0].rows, stored[0].ts_ms_range), (0, None));
     }
@@ -610,11 +842,11 @@ mod tests {
         pull(
             &transport,
             &store,
-            plan(&store, &[Dataset::L4Diffs], window.clone()),
+            plan(&store, &[Dataset::Trades], window.clone()),
             100,
         );
 
-        let again = plan(&store, &[Dataset::L4Diffs], window);
+        let again = plan(&store, &[Dataset::Trades], window);
         let (pending, done) = (again.pending().len(), again.stored().len());
         let stored = pull(&transport, &store, again, 100);
 
@@ -626,11 +858,11 @@ mod tests {
     #[rstest]
     fn test_file_without_manifest_entry_is_pulled_again(dir: TempDir) {
         let store = store(&dir);
-        let orphan = store.data_root.join(DIFFS_15);
+        let orphan = store.data_root.join(TRADES_10);
         fs::create_dir_all(orphan.parent().unwrap()).unwrap();
         fs::write(&orphan, b"interrupted before the manifest was saved").unwrap();
         let transport = FakeTransport::default().respond(200, &page(&[], None));
-        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
+        let plan = plan(&store, &[Dataset::Trades], HOUR_15_MS..HOUR_15_MS + 1);
 
         let stored = pull(&transport, &store, plan, 100);
 
@@ -657,7 +889,7 @@ mod tests {
         ));
         let entry = &stored[0];
         assert_eq!((entry.rows, entry.pages, entry.credits), (4, 1, 1));
-        assert_eq!(entry.request.limit, 1);
+        assert_eq!(entry.request.limit, Some(1));
         assert_eq!(entry.block_range, Some((1_216_268_997, 1_216_268_997)));
     }
 
@@ -700,16 +932,17 @@ mod tests {
     #[rstest]
     fn test_cap_stops_before_the_page_it_cannot_cover(dir: TempDir) {
         let store = store(&dir);
-        let first = page(&[diff("2026-11-10T15:00:00.020Z", 100)], Some("cursor-2"));
+        let first = page(&[trade("2026-11-10T00:00:00.020Z")], Some("cursor-2"));
         let transport = FakeTransport::default().respond(200, &first);
-        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
-        let budget = Budget::new(2);
+        let plan = plan(&store, &[Dataset::Trades], HOUR_15_MS..HOUR_15_MS + 1);
+        // A page of trades may bill up to 50 credits
+        let budget = Budget::new(50);
 
         let result = try_pull(&transport, &store, plan, &budget, 1);
 
         assert!(matches!(
             result,
-            Err(Error::CreditCapReached { cap: 2, spent: 1 })
+            Err(Error::CreditCapReached { cap: 50, spent: 1 })
         ));
         assert_eq!(budget.spent(), 1);
         assert_eq!(transport.urls().len(), 1);
@@ -722,7 +955,7 @@ mod tests {
         let store = store(&dir);
         let rejected = include_str!("../test_data/error_invalid_parameter.json");
         let transport = FakeTransport::default().respond(400, rejected);
-        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
+        let plan = plan(&store, &[Dataset::Trades], HOUR_15_MS..HOUR_15_MS + 1);
         let budget = Budget::new(100);
 
         let result = try_pull(&transport, &store, plan, &budget, 1);
@@ -739,27 +972,20 @@ mod tests {
         let transport = FakeTransport::default()
             .respond(200, &page(&[], None))
             .respond(400, rejected);
-        let plan = plan(
-            &store,
-            &[Dataset::L4Diffs],
-            HOUR_15_MS..HOUR_15_MS + 3 * HOUR_MS,
-        );
+        let window = DAY_10_MS..DAY_10_MS + 3 * DAY_MS;
+        let plan = plan(&store, &[Dataset::Trades], window.clone());
 
-        let result = try_pull(&transport, &store, plan, &Budget::new(100), 1);
+        let result = try_pull(&transport, &store, plan, &Budget::new(1_000), 1);
 
         assert!(matches!(result, Err(Error::Api { status: 400, .. })));
         assert_eq!(transport.urls().len(), 2);
-        assert_eq!(files(&store.data_root), [DIFFS_15]);
-        let again = self::plan(
-            &store,
-            &[Dataset::L4Diffs],
-            HOUR_15_MS..HOUR_15_MS + 3 * HOUR_MS,
-        );
+        assert_eq!(files(&store.data_root), [TRADES_10]);
+        let again = self::plan(&store, &[Dataset::Trades], window);
         assert_eq!((again.stored().len(), again.pending().len()), (1, 2));
     }
 
     #[rstest]
-    #[case(page(&[diff("2026-11-10T16:00:00.000Z", 100)], None), "record outside the requested window")]
+    #[case(page(&[trade("2026-11-11T00:00:00.000Z")], None), "record outside the requested window")]
     #[case(page(&[], Some("cursor-2")), "empty page with has_more set")]
     fn test_page_that_breaks_the_contract_fails_the_partition(
         dir: TempDir,
@@ -768,7 +994,7 @@ mod tests {
     ) {
         let store = store(&dir);
         let transport = FakeTransport::default().respond(200, &body);
-        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
+        let plan = plan(&store, &[Dataset::Trades], HOUR_15_MS..HOUR_15_MS + 1);
 
         let result = try_pull(&transport, &store, plan, &Budget::new(100), 1);
 
@@ -779,11 +1005,11 @@ mod tests {
     #[rstest]
     fn test_repeated_cursor_fails_instead_of_looping(dir: TempDir) {
         let store = store(&dir);
-        let body = page(&[diff("2026-11-10T15:00:00.020Z", 100)], Some("cursor-2"));
+        let body = page(&[trade("2026-11-10T00:00:00.020Z")], Some("cursor-2"));
         let transport = FakeTransport::default()
             .respond(200, &body)
             .respond(200, &body);
-        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
+        let plan = plan(&store, &[Dataset::Trades], HOUR_15_MS..HOUR_15_MS + 1);
 
         let result = try_pull(&transport, &store, plan, &Budget::new(100), 1);
 
@@ -805,34 +1031,189 @@ mod tests {
         }
         let plan = plan(
             &store,
-            &[Dataset::L4Diffs],
-            HOUR_15_MS..HOUR_15_MS + 8 * HOUR_MS,
+            &[Dataset::Trades],
+            DAY_10_MS..DAY_10_MS + 8 * DAY_MS,
         );
-        let budget = Budget::new(100);
+        let budget = Budget::new(1_000);
 
         let mut stored = try_pull(&transport, &store, plan, &budget, 3).unwrap();
 
         stored.sort_by(|a, b| a.path.cmp(&b.path));
-        let hours: Vec<&str> = stored
+        let days: Vec<&str> = stored
             .iter()
-            .map(|entry| &entry.path[DIFFS_15.len() - 10..])
+            .map(|entry| &entry.path[TRADES_10.len() - 18..])
             .collect();
         assert_eq!(
-            hours,
+            days,
             [
-                "15.parquet",
-                "16.parquet",
-                "17.parquet",
-                "18.parquet",
-                "19.parquet",
-                "20.parquet",
-                "21.parquet",
-                "22.parquet"
+                "2026-11-10.parquet",
+                "2026-11-11.parquet",
+                "2026-11-12.parquet",
+                "2026-11-13.parquet",
+                "2026-11-14.parquet",
+                "2026-11-15.parquet",
+                "2026-11-16.parquet",
+                "2026-11-17.parquet"
             ]
         );
         assert_eq!(budget.spent(), 8);
-        let manifest_path = "0xarchive/hyperliquid/perp/BTC-USD/l4_book/diffs/2026-11.jsonl";
-        let manifest = Manifest::load(&store.manifest_root.join(manifest_path)).unwrap();
+        let manifest = Manifest::load(&store.manifest_root.join(TRADES_MANIFEST)).unwrap();
         assert_eq!(manifest.entries().cloned().collect::<Vec<_>>(), stored);
+    }
+
+    fn replay_pull(
+        connector: FakeConnector,
+        store: &Store,
+        plan: Plan,
+        budget: &Budget,
+    ) -> Result<Vec<Entry>, Error> {
+        let replayer = replayer(connector);
+        let replays = Replays {
+            replayer: &replayer,
+            connections: 1,
+            retry: RetryPolicy {
+                max_attempts: 2,
+                base_delay: std::time::Duration::ZERO,
+                max_delay: std::time::Duration::ZERO,
+            },
+        };
+        let transport = FakeTransport::default();
+        let mut stored = Vec::new();
+        let mut on_stored = |entry: &Entry| stored.push(entry.clone());
+        run(
+            &client(&transport),
+            &replays,
+            store,
+            plan,
+            budget,
+            1,
+            &mut on_stored,
+        )?;
+        Ok(stored)
+    }
+
+    #[rstest]
+    fn test_replay_splits_its_diffs_into_one_file_per_hour(dir: TempDir) {
+        let store = store(&dir);
+        let connector = FakeConnector::default().connection(&[
+            started(),
+            snapshot(),
+            batch(&[(HOUR_15_MS - 1, 99), (HOUR_15_MS + 20, 100)]),
+            batch(&[(HOUR_15_MS + HOUR_MS - 1, 101), (HOUR_15_MS + HOUR_MS, 102)]),
+            completed(),
+        ]);
+        let sent = connector.sent();
+        let plan = plan(
+            &store,
+            &[Dataset::L4Diffs],
+            HOUR_15_MS..HOUR_15_MS + 3 * HOUR_MS,
+        );
+        let budget = Budget::new(100);
+
+        let stored = replay_pull(connector, &store, plan, &budget).unwrap();
+
+        let summary: Vec<_> = stored
+            .iter()
+            .map(|entry| (entry.rows, entry.block_range, entry.pages))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (2, Some((100, 101)), 3),
+                (1, Some((102, 102)), 0),
+                (0, None, 0)
+            ]
+        );
+        assert_eq!(budget.spent(), 3);
+        assert_eq!(stored[0].path, DIFFS_15);
+        assert_eq!(
+            stored[0].request,
+            SourceRequest {
+                route: "/ws".to_owned(),
+                channel: Some("l4_diffs".to_owned()),
+                symbol: "BTC".to_owned(),
+                start_ms: HOUR_15_MS,
+                end_ms: HOUR_15_MS + 3 * HOUR_MS - 1,
+                limit: None,
+                api_version: "2026-10-01".to_owned(),
+            }
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(files(&store.data_root).len(), 3);
+    }
+
+    #[rstest]
+    fn test_dropped_replay_keeps_finished_hours_and_restarts_at_the_next(dir: TempDir) {
+        let store = store(&dir);
+        let connector = FakeConnector::default()
+            .connection(&[
+                started(),
+                batch(&[(HOUR_15_MS + 20, 100), (HOUR_15_MS + HOUR_MS, 101)]),
+            ])
+            .connection(&[
+                started(),
+                batch(&[(HOUR_15_MS + HOUR_MS, 101)]),
+                completed(),
+            ]);
+        let sent = connector.sent();
+        let plan = plan(
+            &store,
+            &[Dataset::L4Diffs],
+            HOUR_15_MS..HOUR_15_MS + 2 * HOUR_MS,
+        );
+
+        let stored = replay_pull(connector, &store, plan, &Budget::new(100)).unwrap();
+
+        let rows: Vec<u64> = stored.iter().map(|entry| entry.rows).collect();
+        assert_eq!(rows, [1, 1]);
+        let starts: Vec<i64> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|command| {
+                serde_json::from_str::<Value>(command).unwrap()["start"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(starts, [HOUR_15_MS, HOUR_15_MS + HOUR_MS]);
+        assert_eq!(stored[1].request.start_ms, HOUR_15_MS + HOUR_MS);
+        assert_eq!(files(&store.data_root).len(), 2);
+    }
+
+    #[rstest]
+    fn test_replay_that_keeps_failing_stores_nothing_of_its_hour(dir: TempDir) {
+        let store = store(&dir);
+        let connector = FakeConnector::default()
+            .refuse("HTTP 429")
+            .refuse("HTTP 429");
+        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
+
+        let result = replay_pull(connector, &store, plan, &Budget::new(100));
+
+        assert!(matches!(result, Err(Error::Transport(_))));
+        assert!(files(&store.data_root).is_empty());
+        assert!(files(&store.manifest_root).is_empty());
+    }
+
+    #[rstest]
+    fn test_replay_stops_at_the_credit_cap(dir: TempDir) {
+        let store = store(&dir);
+        let connector = FakeConnector::default().connection(&[
+            started(),
+            snapshot(),
+            batch(&[(HOUR_15_MS + 20, 100)]),
+            completed(),
+        ]);
+        let plan = plan(&store, &[Dataset::L4Diffs], HOUR_15_MS..HOUR_15_MS + 1);
+        let budget = Budget::new(1);
+
+        let result = replay_pull(connector, &store, plan, &budget);
+
+        assert!(matches!(
+            result,
+            Err(Error::CreditCapReached { cap: 1, .. })
+        ));
+        assert!(files(&store.data_root).is_empty());
     }
 }

@@ -11,7 +11,7 @@ use std::{
 use arrow_array::{
     Array, ArrowPrimitiveType, BooleanArray, PrimitiveArray, RecordBatch, StringArray,
     cast::AsArray,
-    types::{Float64Type, Int64Type, UInt32Type, UInt64Type},
+    types::{Float64Type, Int64Type, UInt64Type},
 };
 use lob_forecasting_core::l4_book::{BookError, L4Book, Order, Side};
 use parquet::arrow::{
@@ -30,8 +30,6 @@ pub struct Diff {
     pub ts_ms: i64,
     /// Hyperliquid block that produced the change.
     pub block_number: u64,
-    /// Position of the change within its block.
-    pub seq: u32,
     /// Order identifier.
     pub oid: u64,
     /// Side of the book the order rests on.
@@ -151,7 +149,6 @@ impl fmt::Debug for DiffReader {
 struct DiffColumns {
     ts_ms: PrimitiveArray<Int64Type>,
     block_number: PrimitiveArray<UInt64Type>,
-    seq: PrimitiveArray<UInt32Type>,
     oid: PrimitiveArray<UInt64Type>,
     side: StringArray,
     price: PrimitiveArray<Float64Type>,
@@ -164,7 +161,6 @@ impl DiffColumns {
     const NAMES: &'static [&'static str] = &[
         "ts_ms",
         "block_number",
-        "seq",
         "oid",
         "side",
         "price",
@@ -177,7 +173,6 @@ impl DiffColumns {
         Ok(Self {
             ts_ms: primitive(batch, "ts_ms", path)?.clone(),
             block_number: primitive(batch, "block_number", path)?.clone(),
-            seq: primitive(batch, "seq", path)?.clone(),
             oid: primitive(batch, "oid", path)?.clone(),
             side: strings(batch, "side", path)?.clone(),
             price: primitive(batch, "price", path)?.clone(),
@@ -198,7 +193,6 @@ impl DiffColumns {
         Ok(Diff {
             ts_ms: self.ts_ms.value(row),
             block_number: self.block_number.value(row),
-            seq: self.seq.value(row),
             oid: self.oid.value(row),
             side: side(self.side.value(row), path)?,
             price: self.price.value(row),
@@ -389,7 +383,7 @@ fn side(code: &str, path: &Path) -> Result<Side, Error> {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Float64Array, Int64Array, UInt32Array, UInt64Array};
+    use arrow_array::{ArrayRef, Float64Array, Int64Array, UInt64Array};
     use parquet::arrow::ArrowWriter;
     use rstest::{fixture, rstest};
     use tempfile::TempDir;
@@ -410,11 +404,10 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    fn stored_diff(seq: u32, oid: u64, diff_type: DiffType, new_size: Option<f64>) -> L4Diff {
+    fn stored_diff(row: u32, oid: u64, diff_type: DiffType, new_size: Option<f64>) -> L4Diff {
         L4Diff {
-            ts_ms: HOUR_15_MS + i64::from(seq),
+            ts_ms: HOUR_15_MS + i64::from(row),
             block_number: 11,
-            seq,
             oid,
             user_address: USER.to_owned(),
             coin: "BTC".to_owned(),
@@ -504,7 +497,6 @@ mod tests {
         let columns: Vec<(&str, ArrayRef)> = vec![
             ("ts_ms", Arc::new(Int64Array::from(vec![HOUR_15_MS]))),
             ("block_number", Arc::new(UInt64Array::from(vec![11_u64]))),
-            ("seq", Arc::new(UInt32Array::from(vec![0_u32]))),
             ("oid", Arc::new(UInt64Array::from(vec![1_u64]))),
             ("side", Arc::new(StringArray::from(vec![side]))),
             ("price", Arc::new(Float64Array::from(vec![101.0]))),
@@ -538,7 +530,6 @@ mod tests {
         Diff {
             ts_ms: HOUR_15_MS,
             block_number: 11,
-            seq: 0,
             oid,
             side: Side::Ask,
             price: 101.0,
@@ -571,9 +562,8 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
 
-        let expected = |seq: u32, oid, diff_type, new_size| Diff {
-            ts_ms: HOUR_15_MS + i64::from(seq),
-            seq,
+        let expected = |row: u32, oid, diff_type, new_size| Diff {
+            ts_ms: HOUR_15_MS + i64::from(row),
             ..diff(oid, diff_type, new_size)
         };
         assert_eq!(
@@ -598,17 +588,17 @@ mod tests {
     fn test_diffs_continue_across_record_batches(dir: TempDir) {
         let rows = BATCH_ROWS as u32 + 3;
         let stored: Vec<L4Diff> = (0..rows)
-            .map(|seq| stored_diff(seq, u64::from(seq), DiffType::New, Some(1.0)))
+            .map(|row| stored_diff(row, u64::from(row), DiffType::New, Some(1.0)))
             .collect();
         let path = store(&dir, &stored);
 
-        let seqs: Vec<u32> = DiffReader::open(&path)
+        let oids: Vec<u64> = DiffReader::open(&path)
             .unwrap()
             .unwrap()
-            .map(|diff| diff.unwrap().seq)
+            .map(|diff| diff.unwrap().oid)
             .collect();
 
-        assert_eq!(seqs, (0..rows).collect::<Vec<_>>());
+        assert_eq!(oids, (0..u64::from(rows)).collect::<Vec<_>>());
     }
 
     #[rstest]

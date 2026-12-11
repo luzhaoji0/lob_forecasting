@@ -72,17 +72,15 @@ impl DiffType {
 
 /// One change to one resting order.
 ///
-/// Diffs are ordered by `(block_number, seq)`; many share a timestamp.
+/// Diffs are ordered by block number and, within a block, by the vendor's order of delivery;
+/// many share a timestamp. Decoded from an `l4_batch` message of the WebSocket replay.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "ReplayL4Diff")]
 pub struct L4Diff {
     /// Block time in Unix milliseconds.
-    #[serde(rename = "timestamp", deserialize_with = "rfc3339_ms")]
     pub ts_ms: i64,
     /// Hyperliquid block that produced the change.
     pub block_number: u64,
-    /// Position of the change within its block.
-    pub seq: u32,
     /// Order identifier.
     pub oid: u64,
     /// Address that owns the order.
@@ -98,14 +96,44 @@ pub struct L4Diff {
     /// Resting size after the change; `None` on a removal.
     pub new_size: Option<f64>,
     /// Order this new order is queued ahead of at its price; `None` when appended at the tail.
-    #[serde(default)]
     pub insert_before: Option<u64>,
 }
 
-impl PagedRow for L4Diff {
-    const ROUTE: &'static str = "/v1/hyperliquid/orderbook/{symbol}/l4/diffs";
-    const MAX_LIMIT: u32 = 10_000;
-    const ROWS_PER_CREDIT: u64 = 5_000;
+// See https://docs.0xarchive.io/websocket/l4-orderbook.md
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayL4Diff {
+    ts: i64,
+    bn: u64,
+    oid: u64,
+    user: String,
+    coin: String,
+    side: Side,
+    px: f64,
+    dt: DiffType,
+    #[serde(default)]
+    sz: Option<f64>,
+    #[serde(default, rename = "insertBefore")]
+    insert_before: Option<u64>,
+    #[serde(default, rename = "exchange")]
+    _exchange: IgnoredAny,
+}
+
+impl From<ReplayL4Diff> for L4Diff {
+    fn from(wire: ReplayL4Diff) -> Self {
+        Self {
+            ts_ms: wire.ts,
+            block_number: wire.bn,
+            oid: wire.oid,
+            user_address: wire.user,
+            coin: wire.coin,
+            side: wire.side,
+            price: wire.px,
+            diff_type: wire.dt,
+            new_size: wire.sz,
+            insert_before: wire.insert_before,
+        }
+    }
 }
 
 /// One resting order in an L4 checkpoint.
@@ -443,7 +471,7 @@ mod tests {
 
     #[rstest]
     fn test_l4_diff_decodes_new_and_remove() {
-        let diffs: Vec<L4Diff> = rows(include_str!("../test_data/l4_diffs_page.json"));
+        let diffs: Vec<L4Diff> = rows(include_str!("../test_data/l4_diffs_batch.json"));
 
         assert_eq!(diffs.len(), 4);
         assert_eq!(
@@ -451,7 +479,6 @@ mod tests {
             L4Diff {
                 ts_ms: 1_794_322_800_020,
                 block_number: 1_216_267_659,
-                seq: 158,
                 oid: 600_702_617_752,
                 user_address: "0x023a3d058020fb76cca98f01b3c48c8938a22355".to_owned(),
                 coin: "BTC".to_owned(),

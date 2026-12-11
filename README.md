@@ -28,7 +28,9 @@ lob oxarchive verify --symbol BTC --start 2026-11-10T21:00:00Z --end 2026-11-10T
 ```
 
 `pull` skips partitions that are already stored, so an interrupted run is resumed by repeating
-the command. `--dry-run` lists the partitions without spending credits.
+the command. `--dry-run` lists the partitions without spending credits. L4 diffs come from
+WebSocket replays (`--replays`, at most 2 on the Free plan), the other datasets from the REST
+API (`--workers`, at most 3), both at once.
 
 ## Preprocessing
 
