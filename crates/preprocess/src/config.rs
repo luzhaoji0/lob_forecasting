@@ -53,9 +53,31 @@ pub struct Grid {
     /// which an event is still recorded; half a tick more is allowed for rounding. An event
     /// whose side had no open order is recorded.
     pub max_depth_ticks: u32,
-    /// Recorded events per grid point: row `i` of features and targets follows recorded event
-    /// `stride * (i + 1) - 1` of the hour.
-    pub stride: NonZeroU32,
+    /// Recorded events per row of features: row `i` follows recorded event
+    /// `feature_stride * i` of the hour.
+    pub feature_stride: NonZeroU32,
+    /// Recorded events per row of targets: row `i` follows recorded event `target_stride * i`
+    /// of the hour.
+    pub target_stride: NonZeroU32,
+}
+
+/// What the values of a column measure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DataType {
+    /// A quantity.
+    RealValued,
+    /// A code: a category, a sign or a flag.
+    Categorical,
+}
+
+impl DataType {
+    /// Returns the name `config.json` gives the data type.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::RealValued => "real_valued",
+            Self::Categorical => "categorical",
+        }
+    }
 }
 
 /// A field, feature or target as `config.json` lists it, with the column it writes.
@@ -63,19 +85,27 @@ pub struct Grid {
 pub(crate) struct Definition {
     name: &'static str,
     params: Vec<(&'static str, Value)>,
+    data_type: DataType,
     values: Vec<(&'static str, i64)>,
     pub(crate) column: Column,
 }
 
 impl Definition {
-    /// Creates a definition without parameters whose column has its name.
+    /// Creates a real-valued definition without parameters whose column has its name.
     pub(crate) fn new(name: &'static str, dtype: Dtype) -> Self {
         Self {
             name,
             params: Vec::new(),
+            data_type: DataType::RealValued,
             values: Vec::new(),
             column: Column::new(name, dtype),
         }
+    }
+
+    /// Marks the column categorical.
+    pub(crate) const fn categorical(mut self) -> Self {
+        self.data_type = DataType::Categorical;
+        self
     }
 
     /// Adds a parameter. Parameters are listed in the order they are added.
@@ -101,7 +131,7 @@ impl Definition {
 ///
 /// The file holds the source, the tick, the grid, and each definition of the category on one
 /// line: its name, its parameters, the name of its column where that differs from its own, the
-/// type of the column, and the names of the codes it holds. The start of the SHA-256 of the
+/// type of the column, its data type, and the names of the codes it holds. The start of the SHA-256 of the
 /// file names the build directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
@@ -111,8 +141,8 @@ pub(crate) struct Config {
 
 impl Config {
     /// Creates the configuration of the build of `category` from the stored data under
-    /// `source`, a directory relative to the data root. Events do not depend on the stride of
-    /// `grid`, and their configuration leaves it out. A targets build has one definition.
+    /// `source`, a directory relative to the data root. Features and targets record their own
+    /// stride of `grid`; events depend on neither. A targets build has one definition.
     pub(crate) fn new(
         category: Category,
         source: &str,
@@ -123,9 +153,8 @@ impl Config {
         let depth = format!("\"max_depth_ticks\": {}", grid.max_depth_ticks);
         let grid = match category {
             Category::Events => format!("{{ {depth} }}"),
-            Category::Features | Category::Targets => {
-                format!("{{ {depth}, \"stride\": {} }}", grid.stride)
-            }
+            Category::Features => format!("{{ {depth}, \"stride\": {} }}", grid.feature_stride),
+            Category::Targets => format!("{{ {depth}, \"stride\": {} }}", grid.target_stride),
         };
         let entries: Vec<String> = definitions.iter().map(entry).collect();
         let definitions = match category {
@@ -187,6 +216,10 @@ fn entry(definition: &Definition) -> String {
         members.push(format!("\"column\": {}", json!(column.name)));
     }
     members.push(format!("\"dtype\": {}", json!(column.dtype)));
+    members.push(format!(
+        "\"data_type\": {}",
+        json!(definition.data_type.as_str())
+    ));
     if !definition.values.is_empty() {
         let values: Vec<String> = definition
             .values
@@ -204,17 +237,25 @@ pub(crate) mod testing {
 
     pub(crate) const SOURCE: &str = "0xarchive/hyperliquid/perp/BTC-USD";
 
+    /// A grid with features and targets at the same stride.
     pub(crate) const fn grid(max_depth_ticks: u32, stride: u32) -> Grid {
+        strides(max_depth_ticks, stride, stride)
+    }
+
+    pub(crate) const fn strides(max_depth_ticks: u32, features: u32, targets: u32) -> Grid {
         Grid {
             max_depth_ticks,
-            stride: NonZeroU32::new(stride).unwrap(),
+            feature_stride: NonZeroU32::new(features).unwrap(),
+            target_stride: NonZeroU32::new(targets).unwrap(),
         }
     }
 
     /// Two field definitions: one with named codes, one plain.
     pub(crate) fn fields() -> Vec<Definition> {
         vec![
-            Definition::new("kind", Dtype::U8).values([("submit", 0), ("fill", 2)]),
+            Definition::new("event_type", Dtype::U8)
+                .categorical()
+                .values([("submit", 0), ("fill", 2)]),
             Definition::new("depth", Dtype::F32),
         ]
     }
@@ -252,8 +293,8 @@ mod tests {
   "tick": 1.0,
   "grid": { "max_depth_ticks": 20 },
   "fields": [
-    { "name": "kind", "dtype": "u8", "values": { "submit": 0, "fill": 2 } },
-    { "name": "depth", "dtype": "f32" }
+    { "name": "event_type", "dtype": "u8", "data_type": "categorical", "values": { "submit": 0, "fill": 2 } },
+    { "name": "depth", "dtype": "f32", "data_type": "real_valued" }
   ]
 }
 "#;
@@ -270,8 +311,8 @@ mod tests {
   "tick": 1.0,
   "grid": { "max_depth_ticks": 20, "stride": 5 },
   "features": [
-    { "name": "spread", "dtype": "f32" },
-    { "name": "imbalance", "params": { "levels": 5 }, "column": "imbalance_5", "dtype": "f32" }
+    { "name": "spread", "dtype": "f32", "data_type": "real_valued" },
+    { "name": "imbalance", "params": { "levels": 5 }, "column": "imbalance_5", "dtype": "f32", "data_type": "real_valued" }
   ]
 }
 "#;
@@ -291,7 +332,7 @@ mod tests {
   "source": "0xarchive/hyperliquid/perp/BTC-USD",
   "tick": 1.0,
   "grid": { "max_depth_ticks": 20, "stride": 5 },
-  "target": { "name": "mid_change", "params": { "clock": "trades", "horizon": 10 }, "dtype": "f32" }
+  "target": { "name": "mid_change", "params": { "clock": "trades", "horizon": 10 }, "dtype": "f32", "data_type": "real_valued" }
 }
 "#;
         assert_eq!(config.text(), expected);
@@ -302,8 +343,8 @@ mod tests {
         let config = config(Category::Features, grid(20, 5), &features());
 
         // `sha256sum` of the file of the features test above
-        assert_eq!(config.hash(), "3a8c4d5e");
-        assert_eq!(hash(config.text().as_bytes()), "3a8c4d5e");
+        assert_eq!(config.hash(), "aeba5389");
+        assert_eq!(hash(config.text().as_bytes()), "aeba5389");
     }
 
     #[rstest]
@@ -323,7 +364,9 @@ mod tests {
         };
         let base = events(SOURCE, 1.0, 20, &fields);
         let recoded = [
-            Definition::new("kind", Dtype::U8).values([("submit", 0), ("fill", 1)]),
+            Definition::new("event_type", Dtype::U8)
+                .categorical()
+                .values([("submit", 0), ("fill", 1)]),
             fields[1].clone(),
         ];
         let retyped = [fields[0].clone(), Definition::new("depth", Dtype::U8)];
@@ -333,14 +376,19 @@ mod tests {
         ];
         let reordered = [fields[1].clone(), fields[0].clone()];
         let other_name = [
-            Definition::new("type", Dtype::U8).values([("submit", 0), ("fill", 2)]),
+            Definition::new("type", Dtype::U8)
+                .categorical()
+                .values([("submit", 0), ("fill", 2)]),
             fields[1].clone(),
         ];
         let other_code_name = [
-            Definition::new("kind", Dtype::U8).values([("submit", 0), ("trade", 2)]),
+            Definition::new("event_type", Dtype::U8)
+                .categorical()
+                .values([("submit", 0), ("trade", 2)]),
             fields[1].clone(),
         ];
         let other_param = [fields[0].clone(), fields[1].clone().param("levels", 5)];
+        let other_data_type = [fields[0].clone(), fields[1].clone().categorical()];
 
         let changed = [
             events("other", 1.0, 20, &fields),
@@ -353,6 +401,7 @@ mod tests {
             events(SOURCE, 1.0, 20, &other_name),
             events(SOURCE, 1.0, 20, &other_code_name),
             events(SOURCE, 1.0, 20, &other_param),
+            events(SOURCE, 1.0, 20, &other_data_type),
         ];
 
         for config in changed {

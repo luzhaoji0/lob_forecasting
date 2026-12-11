@@ -47,9 +47,13 @@ pub(crate) struct BuildArgs {
     #[arg(long)]
     max_depth_ticks: u32,
 
-    /// Recorded events per row of features and targets
+    /// Recorded events per row of features
     #[arg(long)]
-    stride: NonZeroU32,
+    feature_stride: NonZeroU32,
+
+    /// Recorded events per row of targets
+    #[arg(long)]
+    target_stride: NonZeroU32,
 
     /// Start of the window in UTC, inclusive: RFC 3339 or YYYY-MM-DD
     #[arg(long, value_parser = parse_time_ms)]
@@ -139,7 +143,8 @@ fn build(
         tick: args.tick,
         grid: Grid {
             max_depth_ticks: args.max_depth_ticks,
-            stride: args.stride,
+            feature_stride: args.feature_stride,
+            target_stride: args.target_stride,
         },
         categories,
         window: args.start..args.end,
@@ -254,11 +259,12 @@ mod tests {
     }
 
     /// The arguments a build cannot leave out, over two hours without stored data.
-    const REQUIRED: [[&str; 2]; 6] = [
+    const REQUIRED: [[&str; 2]; 7] = [
         ["--symbol", "BTC"],
         ["--tick", "0.5"],
         ["--max-depth-ticks", "20"],
-        ["--stride", "5"],
+        ["--feature-stride", "5"],
+        ["--target-stride", "1"],
         ["--start", "2026-11-10T15:00:00Z"],
         ["--end", "2026-11-10T17:00:00Z"],
     ];
@@ -319,7 +325,10 @@ mod tests {
         assert_eq!(args.symbol, "BTC");
         assert_eq!(args.tick, 0.5);
         assert_eq!(args.max_depth_ticks, 20);
-        assert_eq!(args.stride.get(), 5);
+        assert_eq!(
+            (args.feature_stride.get(), args.target_stride.get()),
+            (5, 1)
+        );
         assert_eq!(
             (args.start, args.end),
             (1_794_322_800_000, 1_794_330_000_000)
@@ -333,7 +342,8 @@ mod tests {
     #[rstest]
     #[case("--jobs", "0")]
     #[case("--start", "yesterday")]
-    #[case("--stride", "0")]
+    #[case("--feature-stride", "0")]
+    #[case("--target-stride", "0")]
     #[case("--max-depth-ticks", "1.5")]
     #[case("--tick", "one")]
     fn test_arguments_outside_their_range_are_refused(

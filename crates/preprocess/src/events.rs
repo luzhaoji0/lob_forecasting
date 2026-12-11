@@ -5,7 +5,7 @@ use lob_forecasting_core::l4_book::Side;
 use crate::{
     config::Definition,
     npy::{Dtype, Row},
-    stream::{Kind, Step},
+    stream::{EventType, Step},
 };
 
 /// One column computed from each recorded event.
@@ -21,11 +21,11 @@ pub(crate) trait Field {
 /// price increment is `tick`.
 pub(crate) fn fields(tick: f64) -> Vec<Box<dyn Field>> {
     vec![
-        Box::new(KindCode),
+        Box::new(EventTypeCode),
         Box::new(SideSign),
-        Box::new(Depth { tick }),
-        Box::new(Size),
-        Box::new(Gap { previous_ms: None }),
+        Box::new(LogDepth { tick }),
+        Box::new(LogSize),
+        Box::new(LogGap { previous_ms: None }),
         Box::new(MidChange),
         Box::new(AtBest),
     ]
@@ -34,16 +34,19 @@ pub(crate) fn fields(tick: f64) -> Vec<Box<dyn Field>> {
 /// What the event did to its order: `submit` when the order joined the book, `cancel` when
 /// size left the book without a trade, canceled by the owner or lowered or canceled by the
 /// venue, and `fill` when a trade took the size from the order.
-struct KindCode;
+struct EventTypeCode;
 
-impl Field for KindCode {
+impl Field for EventTypeCode {
     fn definition(&self) -> Definition {
-        let values = Kind::ALL.map(|kind| (kind.name(), i64::from(kind.code())));
-        Definition::new("kind", Dtype::U8).values(values)
+        let values =
+            EventType::ALL.map(|event_type| (event_type.name(), i64::from(event_type.code())));
+        Definition::new("event_type", Dtype::U8)
+            .categorical()
+            .values(values)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
-        row.u8(step.kind.code());
+        row.u8(step.event_type.code());
     }
 }
 
@@ -64,6 +67,7 @@ impl Field for SideSign {
     fn definition(&self) -> Definition {
         let values = [("bid", Side::Bid), ("ask", Side::Ask)];
         Definition::new("side", Dtype::I8)
+            .categorical()
             .values(values.map(|(name, side)| (name, i64::from(Self::code(side)))))
     }
 
@@ -72,51 +76,51 @@ impl Field for SideSign {
     }
 }
 
-/// Ticks from the best price of the order's side before the event to the order's price; 0 at
-/// the best price or better, or when the side had no open order.
-struct Depth {
+/// Natural log of one plus the ticks from the best price of the order's side before the event
+/// to the order's price; 0 at the best price or better, or when the side had no open order.
+struct LogDepth {
     tick: f64,
 }
 
-impl Field for Depth {
+impl Field for LogDepth {
     fn definition(&self) -> Definition {
-        Definition::new("depth", Dtype::F32)
+        Definition::new("log_depth", Dtype::F32)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
         let depth = step.depth().unwrap_or(0.0).max(0.0);
-        row.f32((depth / self.tick) as f32);
+        row.f32((depth / self.tick).ln_1p() as f32);
     }
 }
 
-/// Size submitted, canceled or filled, in units of the instrument.
-struct Size;
+/// Natural log of one plus the size submitted, canceled or filled, in units of the instrument.
+struct LogSize;
 
-impl Field for Size {
+impl Field for LogSize {
     fn definition(&self) -> Definition {
-        Definition::new("size", Dtype::F32)
+        Definition::new("log_size", Dtype::F32)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
-        row.f32(step.size as f32);
+        row.f32(step.size.ln_1p() as f32);
     }
 }
 
-/// Milliseconds of block time since the recorded event before; 0 within a block, NaN without
-/// an event before.
-struct Gap {
+/// Natural log of one plus the milliseconds of block time since the recorded event before; 0
+/// within a block, NaN without an event before.
+struct LogGap {
     previous_ms: Option<i64>,
 }
 
-impl Field for Gap {
+impl Field for LogGap {
     fn definition(&self) -> Definition {
-        Definition::new("gap_ms", Dtype::F32)
+        Definition::new("log_gap_ms", Dtype::F32)
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
         let gap = self.previous_ms.map(|previous| step.ts_ms - previous);
         self.previous_ms = Some(step.ts_ms);
-        row.f32(gap.map_or(f32::NAN, |gap| gap as f32));
+        row.f32(gap.map_or(f32::NAN, |gap| (gap as f64).ln_1p() as f32));
     }
 }
 
@@ -140,7 +144,7 @@ struct AtBest;
 
 impl Field for AtBest {
     fn definition(&self) -> Definition {
-        Definition::new("at_best", Dtype::U8)
+        Definition::new("at_best", Dtype::U8).categorical()
     }
 
     fn write(&mut self, step: &Step, row: &mut Row<'_>) {
@@ -159,9 +163,9 @@ mod tests {
         stream::{self, Phase, Quote},
     };
 
-    const SUBMIT: u8 = Kind::Submit.code();
-    const CANCEL: u8 = Kind::Cancel.code();
-    const FILL: u8 = Kind::Fill.code();
+    const SUBMIT: u8 = EventType::Submit.code();
+    const CANCEL: u8 = EventType::Cancel.code();
+    const FILL: u8 = EventType::Fill.code();
     const BID: i8 = SideSign::code(Side::Bid);
     const ASK: i8 = SideSign::code(Side::Ask);
 
@@ -205,11 +209,11 @@ mod tests {
             .collect();
 
         let expected = [
-            ("kind", Dtype::U8),
+            ("event_type", Dtype::U8),
             ("side", Dtype::I8),
-            ("depth", Dtype::F32),
-            ("size", Dtype::F32),
-            ("gap_ms", Dtype::F32),
+            ("log_depth", Dtype::F32),
+            ("log_size", Dtype::F32),
+            ("log_gap_ms", Dtype::F32),
             ("mid_change", Dtype::F32),
             ("at_best", Dtype::U8),
         ]
@@ -228,17 +232,19 @@ mod tests {
                 .to_owned()
         };
 
-        assert!(text("kind").contains(r#""values": { "submit": 0, "cancel": 1, "fill": 2 }"#));
+        assert!(
+            text("event_type").contains(r#""values": { "submit": 0, "cancel": 1, "fill": 2 }"#)
+        );
         assert!(text("side").contains(r#""values": { "bid": 1, "ask": -1 }"#));
-        assert!(!text("depth").contains("values"));
+        assert!(!text("log_depth").contains("values"));
     }
 
     #[rstest]
     fn test_fields_of_a_sequence_of_events() {
-        let step = |ts_ms, kind, side, price, size, before, after| Step {
+        let step = |ts_ms, event_type, side, price, size, before, after| Step {
             phase: Phase::Hour,
             ts_ms,
-            kind,
+            event_type,
             side,
             price,
             size,
@@ -249,21 +255,38 @@ mod tests {
         let no_bid = Quote { bid: None, ..tight };
         let steps = [
             // An ask inside the spread
-            step(1_000, Kind::Submit, Side::Ask, 101.0, 0.25, wide, tight),
+            step(
+                1_000,
+                EventType::Submit,
+                Side::Ask,
+                101.0,
+                0.25,
+                wide,
+                tight,
+            ),
             // A fill of the whole best bid, in the same block
-            step(1_000, Kind::Fill, Side::Bid, 100.0, 1.5, tight, no_bid),
+            step(1_000, EventType::Fill, Side::Bid, 100.0, 1.5, tight, no_bid),
             // A bid three ticks behind the best, 70 ms later
-            step(1_070, Kind::Submit, Side::Bid, 98.5, 2.0, tight, tight),
-            step(1_075, Kind::Cancel, Side::Ask, 101.0, 0.25, tight, wide),
+            step(1_070, EventType::Submit, Side::Bid, 98.5, 2.0, tight, tight),
+            step(
+                1_075,
+                EventType::Cancel,
+                Side::Ask,
+                101.0,
+                0.25,
+                tight,
+                wide,
+            ),
         ];
 
         let written = rows(&steps);
 
+        let log = |value: f64| value.ln_1p() as f32;
         let expected = [
-            (SUBMIT, ASK, 0.0, 0.25, f32::NAN, -0.5, 1),
-            (FILL, BID, 0.0, 1.5, 0.0, f32::NAN, 1),
-            (SUBMIT, BID, 3.0, 2.0, 70.0, 0.0, 0),
-            (CANCEL, ASK, 0.0, 0.25, 5.0, 0.5, 1),
+            (SUBMIT, ASK, 0.0, log(0.25), f32::NAN, -0.5, 1),
+            (FILL, BID, 0.0, log(1.5), 0.0, f32::NAN, 1),
+            (SUBMIT, BID, log(3.0), log(2.0), log(70.0), 0.0, 0),
+            (CANCEL, ASK, 0.0, log(0.25), log(5.0), 0.5, 1),
         ];
         assert_eq!(written, expected.map(row).concat());
     }

@@ -3,7 +3,7 @@
 use crate::{
     config::Definition,
     npy::Dtype,
-    stream::{Kind, Step},
+    stream::{EventType, Step},
 };
 
 /// What happened from the start of an hour on: one point per recorded event and per fill, in
@@ -20,7 +20,8 @@ impl Path {
     /// Appends the point of `step` and returns its position.
     pub(crate) fn push(&mut self, step: &Step) -> usize {
         let fills = self.fills.last().copied().unwrap_or(0);
-        self.fills.push(fills + u32::from(step.kind == Kind::Fill));
+        self.fills
+            .push(fills + u32::from(step.event_type == EventType::Fill));
         self.mid.push(step.after.mid().unwrap_or(f64::NAN));
         self.mid.len() - 1
     }
@@ -58,7 +59,8 @@ impl Target for MidChangeOverFills {
     fn definition(&self) -> Definition {
         Definition::new("mid_change", Dtype::F32)
             .param("clock", "trades")
-            .param("horizon", self.horizon)
+            .param("horizon_fills", self.horizon)
+            .column_name(format!("mid_change_{}_fills", self.horizon))
     }
 
     fn compute(&self, path: &Path, at: usize) -> Option<f32> {
@@ -77,11 +79,11 @@ mod tests {
     use crate::config::{Category, Config, testing::grid};
     use crate::stream::{Phase, Quote, testing::quote};
 
-    /// A path with one point per `(kind, mid after the point)`; no mid leaves the bid side
-    /// empty.
-    fn path(points: &[(Kind, Option<f64>)]) -> Path {
+    /// A path with one point per `(event type, mid after the point)`; no mid leaves the bid
+    /// side empty.
+    fn path(points: &[(EventType, Option<f64>)]) -> Path {
         let mut path = Path::default();
-        for (index, (kind, mid)) in points.iter().enumerate() {
+        for (index, (event_type, mid)) in points.iter().enumerate() {
             let after = mid.map_or(
                 Quote {
                     bid: None,
@@ -92,7 +94,7 @@ mod tests {
             let step = Step {
                 phase: Phase::Hour,
                 ts_ms: 0,
-                kind: *kind,
+                event_type: *event_type,
                 side: Side::Bid,
                 price: 100.0,
                 size: 1.0,
@@ -114,11 +116,11 @@ mod tests {
         #[case] expected: [Option<f32>; 5],
     ) {
         let path = path(&[
-            (Kind::Submit, Some(100.0)),
-            (Kind::Fill, Some(100.5)),
-            (Kind::Cancel, Some(100.5)),
-            (Kind::Fill, Some(101.0)),
-            (Kind::Fill, Some(99.0)),
+            (EventType::Submit, Some(100.0)),
+            (EventType::Fill, Some(100.5)),
+            (EventType::Cancel, Some(100.5)),
+            (EventType::Fill, Some(101.0)),
+            (EventType::Fill, Some(99.0)),
         ]);
         let target = MidChangeOverFills::new(horizon);
 
@@ -130,9 +132,9 @@ mod tests {
     #[rstest]
     fn test_mid_change_is_nan_while_a_side_is_empty_at_either_end() {
         let path = path(&[
-            (Kind::Submit, None),
-            (Kind::Fill, Some(100.0)),
-            (Kind::Fill, None),
+            (EventType::Submit, None),
+            (EventType::Fill, Some(100.0)),
+            (EventType::Fill, None),
         ]);
         let target = MidChangeOverFills::new(1);
 
@@ -147,10 +149,10 @@ mod tests {
 
         assert_eq!(
             (definition.column.name.as_str(), definition.column.dtype),
-            ("mid_change", Dtype::F32)
+            ("mid_change_10_fills", Dtype::F32)
         );
         let config = Config::new(Category::Targets, "source", 1.0, grid(20, 5), &[definition]);
-        let params = r#""params": { "clock": "trades", "horizon": 10 }"#;
+        let params = r#""params": { "clock": "trades", "horizon_fills": 10 }"#;
         assert!(config.text().contains(params), "{}", config.text());
     }
 }

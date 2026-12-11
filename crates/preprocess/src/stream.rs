@@ -32,11 +32,11 @@ pub(crate) enum Phase {
     Ahead,
 }
 
-/// What a diff did to the size of its order. The discriminant is the code of the kind in the
-/// `kind` column of an events array.
+/// What a diff did to the size of its order. The discriminant is the code of the event type in
+/// the `event_type` column of an events array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Kind {
+pub(crate) enum EventType {
     /// The order joined the book: a `new` diff. An owner who changes the size or price of an
     /// order cancels it and submits another.
     Submit = 0,
@@ -50,11 +50,11 @@ pub(crate) enum Kind {
     Fill = 2,
 }
 
-impl Kind {
-    /// Every kind, in the order of its code.
+impl EventType {
+    /// Every event type, in the order of its code.
     pub(crate) const ALL: [Self; 3] = [Self::Submit, Self::Cancel, Self::Fill];
 
-    /// Returns the name of the kind in `config.json`.
+    /// Returns the name of the event type in `config.json`.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Submit => "submit",
@@ -63,7 +63,7 @@ impl Kind {
         }
     }
 
-    /// Returns the code of the kind in an events array.
+    /// Returns the code of the event type in an events array.
     pub(crate) const fn code(self) -> u8 {
         self as u8
     }
@@ -105,7 +105,7 @@ pub(crate) struct Step {
     pub(crate) phase: Phase,
     /// Block time in Unix milliseconds.
     pub(crate) ts_ms: i64,
-    pub(crate) kind: Kind,
+    pub(crate) event_type: EventType,
     pub(crate) side: Side,
     pub(crate) price: f64,
     /// Size that joined the book, left it without a trade or was filled.
@@ -400,22 +400,22 @@ impl HourStream {
             };
 
             let resting = book.get(diff.oid).map(|order| order.size);
-            let (kind, size) = match (diff.diff_type, diff.new_size, resting) {
-                (DiffType::New, Some(size), None) => (Kind::Submit, size),
+            let (event_type, size) = match (diff.diff_type, diff.new_size, resting) {
+                (DiffType::New, Some(size), None) => (EventType::Submit, size),
                 (DiffType::Update, Some(size), Some(resting)) if size <= resting => {
                     let (taken, tolerance) = (resting - size, SIZE_TOLERANCE * resting);
                     if !open.fills.holds(diff.oid, diff.ts_ms, taken, tolerance)
                         || open.precedes_its_fill(book, &diff, taken, tolerance)
                     {
-                        (Kind::Cancel, taken)
+                        (EventType::Cancel, taken)
                     } else if open.advance_passed(book, diff) {
                         continue;
                     } else {
                         open.fills.take(diff.oid, diff.ts_ms, taken, tolerance);
-                        (Kind::Fill, taken)
+                        (EventType::Fill, taken)
                     }
                 }
-                (DiffType::Remove, _, Some(resting)) => (Kind::Cancel, resting),
+                (DiffType::Remove, _, Some(resting)) => (EventType::Cancel, resting),
                 _ => {
                     self.skipped.rejected += 1;
                     continue;
@@ -437,7 +437,7 @@ impl HourStream {
             return Ok(Some(Step {
                 phase,
                 ts_ms: diff.ts_ms,
-                kind,
+                event_type,
                 side: diff.side,
                 price: diff.price,
                 size,
@@ -713,7 +713,7 @@ mod tests {
 
     fn step(
         (phase, block): (Phase, i64),
-        (kind, side, price, size): (Kind, Side, f64, f64),
+        (event_type, side, price, size): (EventType, Side, f64, f64),
         (before, after): (Quote, Quote),
     ) -> Step {
         let hour = match phase {
@@ -724,7 +724,7 @@ mod tests {
         Step {
             phase,
             ts_ms: HOUR_MS_15 + hour * HOUR_MS + block,
-            kind,
+            event_type,
             side,
             price,
             size,
@@ -735,14 +735,15 @@ mod tests {
 
     #[rstest]
     fn test_kinds_have_the_codes_and_names_of_an_events_array() {
-        let kinds = Kind::ALL.map(|kind| (kind, kind.code(), kind.name()));
+        let event_types =
+            EventType::ALL.map(|event_type| (event_type, event_type.code(), event_type.name()));
 
         let expected = [
-            (Kind::Submit, 0, "submit"),
-            (Kind::Cancel, 1, "cancel"),
-            (Kind::Fill, 2, "fill"),
+            (EventType::Submit, 0, "submit"),
+            (EventType::Cancel, 1, "cancel"),
+            (EventType::Fill, 2, "fill"),
         ];
-        assert_eq!(kinds, expected);
+        assert_eq!(event_types, expected);
     }
 
     #[rstest]
@@ -764,18 +765,26 @@ mod tests {
             [
                 step(
                     (warmup, 11),
-                    (Kind::Submit, bid, 100.0, 3.0),
+                    (EventType::Submit, bid, 100.0, 3.0),
                     (start, joined)
                 ),
                 step(
                     (warmup, 12),
-                    (Kind::Submit, ask, 101.0, 4.0),
+                    (EventType::Submit, ask, 101.0, 4.0),
                     (joined, tight)
                 ),
-                step((hour, 20), (Kind::Fill, bid, 100.0, 1.0), (tight, hit)),
-                step((hour, 20), (Kind::Fill, bid, 100.0, 3.0), (hit, lower)),
-                step((hour, 21), (Kind::Submit, bid, 60.0, 7.0), (lower, lower)),
-                step((hour, 25), (Kind::Cancel, ask, 101.0, 4.0), (lower, wide)),
+                step((hour, 20), (EventType::Fill, bid, 100.0, 1.0), (tight, hit)),
+                step((hour, 20), (EventType::Fill, bid, 100.0, 3.0), (hit, lower)),
+                step(
+                    (hour, 21),
+                    (EventType::Submit, bid, 60.0, 7.0),
+                    (lower, lower)
+                ),
+                step(
+                    (hour, 25),
+                    (EventType::Cancel, ask, 101.0, 4.0),
+                    (lower, wide)
+                ),
             ]
         );
         assert_eq!(
@@ -799,7 +808,7 @@ mod tests {
         let joined = quote((99.0, 3.0), (102.0, 5.0));
         let ahead = step(
             (Phase::Ahead, 30),
-            (Kind::Submit, Side::Bid, 99.0, 1.0),
+            (EventType::Submit, Side::Bid, 99.0, 1.0),
             (wide, joined),
         );
         assert_eq!(without.len(), 6);
@@ -865,9 +874,9 @@ mod tests {
 
         let blocks: Vec<_> = steps
             .iter()
-            .map(|step| (step.ts_ms - HOUR_MS_15, step.kind))
+            .map(|step| (step.ts_ms - HOUR_MS_15, step.event_type))
             .collect();
-        assert_eq!(blocks, [(22, Kind::Submit), (23, Kind::Cancel)]);
+        assert_eq!(blocks, [(22, EventType::Submit), (23, EventType::Cancel)]);
         assert_eq!(steps[0].before.best(Side::Bid), Some(100.0));
         assert_eq!(steps[0].before.ask, None);
         assert_eq!(steps[0].depth(), None);
@@ -899,8 +908,8 @@ mod tests {
 
         assert_eq!(steps.len(), 1);
         assert_eq!(
-            (steps[0].phase, steps[0].kind, steps[0].size),
-            (Phase::Hour, Kind::Fill, 0.75)
+            (steps[0].phase, steps[0].event_type, steps[0].size),
+            (Phase::Hour, EventType::Fill, 0.75)
         );
         assert_eq!(steps[0].after.mid(), Some(100.5));
         assert_eq!(skipped, Skipped::default());
@@ -946,18 +955,21 @@ mod tests {
 
         let (steps, skipped) = steps(&dir, false);
 
-        let changes: Vec<_> = steps.iter().map(|step| (step.kind, step.size)).collect();
+        let changes: Vec<_> = steps
+            .iter()
+            .map(|step| (step.event_type, step.size))
+            .collect();
         let lowered = 0.3 - 0.2;
         let filled = 0.2 - 0.15;
         assert_eq!(
             changes,
             [
-                (Kind::Cancel, lowered),
-                (Kind::Fill, filled),
-                (Kind::Fill, 0.15),
-                (Kind::Cancel, 0.25),
-                (Kind::Fill, 0.25),
-                (Kind::Cancel, 0.4),
+                (EventType::Cancel, lowered),
+                (EventType::Fill, filled),
+                (EventType::Fill, 0.15),
+                (EventType::Cancel, 0.25),
+                (EventType::Fill, 0.25),
+                (EventType::Cancel, 0.4),
             ]
         );
         assert_eq!(skipped, Skipped::default());
@@ -978,8 +990,11 @@ mod tests {
 
         let (steps, skipped) = steps(&dir, false);
 
-        let changes: Vec<_> = steps.iter().map(|step| (step.kind, step.size)).collect();
-        assert_eq!(changes, [(Kind::Cancel, 0.5)]);
+        let changes: Vec<_> = steps
+            .iter()
+            .map(|step| (step.event_type, step.size))
+            .collect();
+        assert_eq!(changes, [(EventType::Cancel, 0.5)]);
         assert_eq!(
             skipped,
             Skipped {
@@ -1016,9 +1031,9 @@ mod tests {
         let joined = stream.next_step().unwrap().unwrap();
 
         // The order of size zero is in the book until its `remove` is applied
-        assert_eq!((filled.kind, filled.size), (Kind::Fill, 0.5));
+        assert_eq!((filled.event_type, filled.size), (EventType::Fill, 0.5));
         assert_eq!(orders_after_fill, 2);
-        assert_eq!((joined.kind, joined.size), (Kind::Submit, 1.0));
+        assert_eq!((joined.event_type, joined.size), (EventType::Submit, 1.0));
         assert_eq!(stream.book().unwrap().len(), 2);
         assert_eq!(stream.next_step().unwrap(), None);
         assert_eq!(stream.skipped(), Skipped::default());
@@ -1066,18 +1081,26 @@ mod tests {
         assert_eq!(
             steps,
             [
-                step(hour, (Kind::Fill, bid, 100.0, 1.0), (quotes[0], quotes[1])),
                 step(
                     hour,
-                    (Kind::Cancel, bid, 100.0, 0.5),
+                    (EventType::Fill, bid, 100.0, 1.0),
+                    (quotes[0], quotes[1])
+                ),
+                step(
+                    hour,
+                    (EventType::Cancel, bid, 100.0, 0.5),
                     (quotes[1], quotes[2])
                 ),
                 step(
                     hour,
-                    (Kind::Cancel, bid, 99.0, 0.25),
+                    (EventType::Cancel, bid, 99.0, 0.25),
                     (quotes[2], quotes[3])
                 ),
-                step(hour, (Kind::Fill, bid, 99.0, 0.5), (quotes[3], quotes[4])),
+                step(
+                    hour,
+                    (EventType::Fill, bid, 99.0, 0.5),
+                    (quotes[3], quotes[4])
+                ),
             ]
         );
         assert_eq!(skipped, Skipped::default());
@@ -1113,14 +1136,14 @@ mod tests {
 
         let changes: Vec<_> = steps
             .iter()
-            .map(|step| (step.kind, step.price, step.size, step.depth()))
+            .map(|step| (step.event_type, step.price, step.size, step.depth()))
             .collect();
         assert_eq!(
             changes,
             [
-                (Kind::Cancel, 102.0, 0.25, Some(1.0)),
-                (Kind::Fill, 101.0, 1.0, Some(0.0)),
-                (Kind::Fill, 102.0, 0.25, Some(0.0)),
+                (EventType::Cancel, 102.0, 0.25, Some(1.0)),
+                (EventType::Fill, 101.0, 1.0, Some(0.0)),
+                (EventType::Fill, 102.0, 0.25, Some(0.0)),
             ]
         );
         assert_eq!(skipped, Skipped::default());
@@ -1158,15 +1181,15 @@ mod tests {
 
         let changes: Vec<_> = steps
             .iter()
-            .map(|step| (step.kind, step.price, step.size, step.depth()))
+            .map(|step| (step.event_type, step.price, step.size, step.depth()))
             .collect();
         assert_eq!(
             changes,
             [
-                (Kind::Cancel, 102.0, 0.25, Some(1.0)),
-                (Kind::Cancel, 101.5, 2.0, Some(0.5)),
-                (Kind::Fill, 101.0, 1.0, Some(0.0)),
-                (Kind::Fill, 102.0, 0.25, Some(0.0)),
+                (EventType::Cancel, 102.0, 0.25, Some(1.0)),
+                (EventType::Cancel, 101.5, 2.0, Some(0.5)),
+                (EventType::Fill, 101.0, 1.0, Some(0.0)),
+                (EventType::Fill, 102.0, 0.25, Some(0.0)),
             ]
         );
         assert_eq!(skipped, Skipped::default());
@@ -1202,15 +1225,22 @@ mod tests {
 
         let changes: Vec<_> = steps
             .iter()
-            .map(|step| (step.ts_ms - HOUR_MS_15, step.kind, step.size, step.depth()))
+            .map(|step| {
+                (
+                    step.ts_ms - HOUR_MS_15,
+                    step.event_type,
+                    step.size,
+                    step.depth(),
+                )
+            })
             .collect();
         assert_eq!(
             changes,
             [
-                (20, Kind::Fill, 0.5, Some(1.0)),
-                (20, Kind::Fill, 0.5, Some(0.0)),
-                (20, Kind::Cancel, 0.5, Some(0.0)),
-                (21, Kind::Cancel, 0.25, Some(0.0)),
+                (20, EventType::Fill, 0.5, Some(1.0)),
+                (20, EventType::Fill, 0.5, Some(0.0)),
+                (20, EventType::Cancel, 0.5, Some(0.0)),
+                (21, EventType::Cancel, 0.25, Some(0.0)),
             ]
         );
         assert_eq!(skipped, Skipped::default());

@@ -7,7 +7,7 @@ use lob_forecasting_core::l4_book::{L4Book, Level, Side};
 use crate::{
     config::Definition,
     npy::{Dtype, Row},
-    stream::{Kind, Step},
+    stream::{EventType, Step},
 };
 
 /// One `f32` column computed at each grid point.
@@ -32,17 +32,29 @@ pub(crate) fn features() -> Vec<Box<dyn Feature>> {
         Box::new(FlowImbalance::new(500)),
         Box::new(TradeImbalance::new(500)),
         Box::new(MidChange::new(500)),
-        Box::new(Volatility::new(500)),
+        Box::new(RealizedVolatility::new(500)),
         Box::new(ElapsedMs::new(500)),
     ]
 }
 
-/// Returns the definition of the feature `name` with one parameter, whose column is named after
-/// both.
+/// Returns the definition of the feature `name` with the parameter `param` set to `value`. The
+/// last word of `param` is the unit of the value. The column is the name, the value and its
+/// unit, as in `imbalance_5_levels`, with any other word of `param` but `window` before the
+/// value, as in `realized_volatility_half_life_500_fills`.
 fn definition(name: &'static str, param: &'static str, value: usize) -> Definition {
+    let (count, unit) = param.rsplit_once('_').unwrap_or(("window", param));
+    let unit = if value == 1 {
+        unit.strip_suffix('s').unwrap_or(unit)
+    } else {
+        unit
+    };
+    let column = match count {
+        "window" => format!("{name}_{value}_{unit}"),
+        count => format!("{name}_{count}_{value}_{unit}"),
+    };
     Definition::new(name, Dtype::F32)
         .param(param, value)
-        .column_name(format!("{name}_{value}"))
+        .column_name(column)
 }
 
 fn write(value: Option<f64>, row: &mut Row<'_>) {
@@ -201,7 +213,7 @@ impl FlowImbalance {
 
 impl Feature for FlowImbalance {
     fn definition(&self) -> Definition {
-        definition("flow_imbalance", "window", self.flow.window)
+        definition("flow_imbalance", "window_events", self.flow.window)
     }
 
     fn observe(&mut self, step: &Step) {
@@ -238,11 +250,11 @@ impl TradeImbalance {
 
 impl Feature for TradeImbalance {
     fn definition(&self) -> Definition {
-        definition("trade_imbalance", "window", self.total.window)
+        definition("trade_imbalance", "window_events", self.total.window)
     }
 
     fn observe(&mut self, step: &Step) {
-        let filled = if step.kind == Kind::Fill {
+        let filled = if step.event_type == EventType::Fill {
             step.size
         } else {
             0.0
@@ -279,7 +291,7 @@ impl MidChange {
 
 impl Feature for MidChange {
     fn definition(&self) -> Definition {
-        definition("mid_change", "window", self.mids.distance)
+        definition("mid_change", "window_events", self.mids.distance)
     }
 
     fn observe(&mut self, step: &Step) {
@@ -291,33 +303,42 @@ impl Feature for MidChange {
     }
 }
 
-/// Sum of the absolute mid price changes of the last `window` recorded events; NaN before
-/// `window` events.
-struct Volatility {
-    moves: Rolling,
+/// Square root of the sum of the squared mid price changes of the recorded events, each weighted
+/// by one half for every `half_life` fills recorded since; a change while a side has no open
+/// order counts as 0.
+struct RealizedVolatility {
+    half_life: usize,
+    /// Weight kept by the sum at each fill: one half to the power of `1 / half_life`
+    decay: f64,
+    sum: f64,
 }
 
-impl Volatility {
-    fn new(window: usize) -> Self {
+impl RealizedVolatility {
+    fn new(half_life: usize) -> Self {
         Self {
-            moves: Rolling::new(window),
+            half_life,
+            decay: 0.5_f64.powf(1.0 / half_life as f64),
+            sum: 0.0,
         }
     }
 }
 
-impl Feature for Volatility {
+impl Feature for RealizedVolatility {
     fn definition(&self) -> Definition {
-        definition("volatility", "window", self.moves.window)
+        definition("realized_volatility", "half_life_fills", self.half_life)
     }
 
     fn observe(&mut self, step: &Step) {
+        if step.event_type == EventType::Fill {
+            self.sum *= self.decay;
+        }
         let mids = step.before.mid().zip(step.after.mid());
-        self.moves
-            .push(mids.map_or(0.0, |(before, after)| (after - before).abs()));
+        let change = mids.map_or(0.0, |(before, after)| after - before);
+        self.sum += change * change;
     }
 
     fn write(&self, _book: &L4Book, row: &mut Row<'_>) {
-        write(self.moves.sum(), row);
+        write(Some(self.sum.sqrt()), row);
     }
 }
 
@@ -337,7 +358,7 @@ impl ElapsedMs {
 
 impl Feature for ElapsedMs {
     fn definition(&self) -> Definition {
-        definition("elapsed_ms", "window", self.times.distance)
+        definition("elapsed_ms", "window_events", self.times.distance)
     }
 
     fn observe(&mut self, step: &Step) {
@@ -384,11 +405,18 @@ mod tests {
         steps.iter().map(&mut after_each).collect()
     }
 
-    fn step(ts_ms: i64, kind: Kind, side: Side, size: f64, before: Quote, after: Quote) -> Step {
+    fn step(
+        ts_ms: i64,
+        event_type: EventType,
+        side: Side,
+        size: f64,
+        before: Quote,
+        after: Quote,
+    ) -> Step {
         Step {
             phase: Phase::Hour,
             ts_ms,
-            kind,
+            event_type,
             side,
             price: 100.0,
             size,
@@ -433,7 +461,7 @@ mod tests {
             Box::new(FlowImbalance::new(500)),
             Box::new(TradeImbalance::new(50)),
             Box::new(MidChange::new(20)),
-            Box::new(Volatility::new(7)),
+            Box::new(RealizedVolatility::new(300)),
             Box::new(ElapsedMs::new(1)),
         ];
 
@@ -445,12 +473,12 @@ mod tests {
 
         let names = [
             "spread",
-            "imbalance_5",
-            "flow_imbalance_500",
-            "trade_imbalance_50",
-            "mid_change_20",
-            "volatility_7",
-            "elapsed_ms_1",
+            "imbalance_5_levels",
+            "flow_imbalance_500_events",
+            "trade_imbalance_50_events",
+            "mid_change_20_events",
+            "realized_volatility_half_life_300_fills",
+            "elapsed_ms_1_event",
         ];
         let expected: Vec<_> = names.map(|name| (name.to_owned(), Dtype::F32)).into();
         assert_eq!(columns, expected);
@@ -557,7 +585,7 @@ mod tests {
         let quotes = |bid, ask| Quote { bid, ask };
         let bid_moves = step(
             0,
-            Kind::Submit,
+            EventType::Submit,
             Side::Bid,
             1.0,
             quotes(level(before), still),
@@ -587,27 +615,27 @@ mod tests {
         let lower = quote((99.0, 6.0), (101.0, 2.0));
         let steps = [
             // An ask inside the spread, then two fills of the best bid, the second in full
-            step(1_000, Kind::Submit, Side::Ask, 2.0, wide, tight),
-            step(1_070, Kind::Fill, Side::Bid, 3.0, tight, hit),
-            step(1_070, Kind::Fill, Side::Bid, 1.0, hit, lower),
+            step(1_000, EventType::Submit, Side::Ask, 2.0, wide, tight),
+            step(1_070, EventType::Fill, Side::Bid, 3.0, tight, hit),
+            step(1_070, EventType::Fill, Side::Bid, 1.0, hit, lower),
             // A buyer takes half of the best ask
             step(
                 1_300,
-                Kind::Fill,
+                EventType::Fill,
                 Side::Ask,
                 1.0,
                 lower,
                 quote((99.0, 6.0), (101.0, 1.0)),
             ),
-            step(1_310, Kind::Cancel, Side::Bid, 2.0, lower, lower),
-            step(1_500, Kind::Submit, Side::Bid, 2.0, lower, lower),
+            step(1_310, EventType::Cancel, Side::Bid, 2.0, lower, lower),
+            step(1_500, EventType::Submit, Side::Bid, 2.0, lower, lower),
         ];
 
         let mut features: [Box<dyn Feature>; 5] = [
             Box::new(FlowImbalance::new(3)),
             Box::new(TradeImbalance::new(3)),
             Box::new(MidChange::new(3)),
-            Box::new(Volatility::new(3)),
+            Box::new(RealizedVolatility::new(1)),
             Box::new(ElapsedMs::new(3)),
         ];
 
@@ -619,7 +647,8 @@ mod tests {
             [nan, nan, -1.0, -0.6, 0.0, 1.0],
             // Mid after each event: 100.5, 100.5, 100, 100, 100, 100
             [nan, nan, nan, -0.5, -0.5, 0.0],
-            [nan, nan, 1.0, 0.5, 0.5, 0.0],
+            // Squared changes 0.25, 0, 0.25, 0, 0, 0, halved at each of the three fills
+            [0.25, 0.125, 0.3125, 0.15625, 0.15625, 0.15625].map(|sum: f64| sum.sqrt() as f32),
             [nan, nan, nan, 300.0, 240.0, 430.0],
         ];
         for (feature, expected) in features.iter_mut().zip(expected) {
@@ -633,8 +662,8 @@ mod tests {
     fn test_trade_imbalance_without_a_fill_is_zero() {
         let quote = quote((100.0, 1.0), (101.0, 1.0));
         let steps = [
-            step(0, Kind::Submit, Side::Bid, 2.0, quote, quote),
-            step(1, Kind::Cancel, Side::Ask, 5.0, quote, quote),
+            step(0, EventType::Submit, Side::Bid, 2.0, quote, quote),
+            step(1, EventType::Cancel, Side::Ask, 5.0, quote, quote),
         ];
 
         let imbalance = values(&mut TradeImbalance::new(2), &steps);
@@ -647,15 +676,15 @@ mod tests {
         let full = quote((100.0, 1.0), (101.0, 1.0));
         let no_bid = Quote { bid: None, ..full };
         let steps = [
-            step(0, Kind::Cancel, Side::Bid, 1.0, full, no_bid),
-            step(1, Kind::Submit, Side::Bid, 1.0, no_bid, full),
-            step(2, Kind::Submit, Side::Bid, 1.0, full, full),
+            step(0, EventType::Cancel, Side::Bid, 1.0, full, no_bid),
+            step(1, EventType::Submit, Side::Bid, 1.0, no_bid, full),
+            step(2, EventType::Submit, Side::Bid, 1.0, full, full),
         ];
 
         let change = values(&mut MidChange::new(1), &steps);
-        let volatility = values(&mut Volatility::new(2), &steps);
+        let volatility = values(&mut RealizedVolatility::new(2), &steps);
 
         assert!(nan_or_eq(&change, &[f32::NAN, f32::NAN, 0.0]));
-        assert!(nan_or_eq(&volatility, &[f32::NAN, 0.0, 0.0]));
+        assert_eq!(volatility, [0.0, 0.0, 0.0]);
     }
 }

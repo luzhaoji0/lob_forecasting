@@ -36,9 +36,11 @@ the command. `--dry-run` lists the partitions without spending credits.
 checkpoints and trades, under `data/preprocessed/`.
 
 ```bash
-lob preprocess all --symbol BTC --tick 1 --max-depth-ticks 20 --stride 5 \
+lob preprocess all --symbol BTC --tick 1 --max-depth-ticks 20 \
+    --feature-stride 10 --target-stride 1 \
     --start 2026-11-05 --end 2026-11-12
-lob preprocess targets --symbol BTC --tick 1 --max-depth-ticks 20 --stride 5 \
+lob preprocess targets --symbol BTC --tick 1 --max-depth-ticks 20 \
+    --feature-stride 10 --target-stride 1 \
     --start 2026-11-05 --end 2026-11-12
 lob preprocess list
 ```

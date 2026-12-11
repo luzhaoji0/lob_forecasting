@@ -22,7 +22,7 @@ use crate::{
     features::{self, Feature},
     npy::{Column, Records},
     store::{self, BuildStore},
-    stream::{HourStream, Kind, Phase, Step},
+    stream::{EventType, HourStream, Phase, Step},
     targets::{self, Path as FuturePath, Target},
 };
 
@@ -117,9 +117,10 @@ struct Plan {
 /// Each hour is replayed on its own, after the hour before it, from the first stored checkpoint
 /// found; all categories of the hour come from that one replay. An hour without its diff file
 /// or its trades file is not built in any category, and a window in which no hour has both
-/// files creates no build directory. Features and targets have one row per grid point: row `i`
-/// follows recorded event `stride * (i + 1) - 1` of the hour. Targets continue the replay into
-/// the hour after until each can be computed; one the stored data does not reach is NaN.
+/// files creates no build directory. Features and targets have one row per grid point of
+/// their own stride: row `i` follows recorded event `stride * i` of the hour. Targets continue
+/// the replay into the hour after until each can be computed; one the stored data does not
+/// reach is NaN.
 /// `on_hour` is called for each category as an hour completes, from the thread that built it.
 ///
 /// # Errors
@@ -294,7 +295,7 @@ fn build_hour(request: &Request<'_>, plans: &[Plan], start_ms: i64) -> Result<Ve
     let mut points_ahead: usize = 0;
     while let Some(step) = stream.next_step()? {
         let is_recorded = recorded.holds(&step);
-        let mut is_grid_point = false;
+        let (mut is_feature_point, mut is_target_point) = (false, false);
         if is_recorded && step.phase != Phase::Ahead {
             if let Some(events) = &mut events {
                 events.record(&step);
@@ -303,12 +304,14 @@ fn build_hour(request: &Request<'_>, plans: &[Plan], start_ms: i64) -> Result<Ve
                 features.observe(&step);
             }
             if step.phase == Phase::Hour {
+                let grid = request.grid;
+                is_feature_point = recorded_in_hour.is_multiple_of(grid.feature_stride.get());
+                is_target_point = recorded_in_hour.is_multiple_of(grid.target_stride.get());
                 recorded_in_hour += 1;
-                is_grid_point = recorded_in_hour.is_multiple_of(request.grid.stride.get());
             }
 
             // A step leaves a book behind, so the stream has one here
-            if is_grid_point
+            if is_feature_point
                 && let Some(features) = &mut features
                 && let Some(book) = stream.book()
             {
@@ -317,9 +320,9 @@ fn build_hour(request: &Request<'_>, plans: &[Plan], start_ms: i64) -> Result<Ve
         }
         if let Some(targets) = &mut targets
             && step.phase != Phase::Warmup
-            && (is_recorded || step.kind == Kind::Fill)
+            && (is_recorded || step.event_type == EventType::Fill)
         {
-            targets.follow(&step, is_grid_point);
+            targets.follow(&step, is_target_point);
             if step.phase == Phase::Ahead {
                 if points_ahead.is_multiple_of(REACH_CHECK_POINTS) && targets.reached() {
                     break;
@@ -506,7 +509,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::testing::grid,
+        config::testing::{grid, strides},
         stream::testing::{
             HOUR_MS_15, NEW, REMOVE, UPDATE, diff, fill, instrument, order, store_checkpoint,
             store_diffs, store_trades, store_two_hours, two_hours_fills,
@@ -516,9 +519,9 @@ mod tests {
     const EVENTS: &[Category] = &[Category::Events];
     const FILE: &str = "2026-11-10/15.npy";
 
-    const SUBMIT: u8 = Kind::Submit.code();
-    const CANCEL: u8 = Kind::Cancel.code();
-    const FILL: u8 = Kind::Fill.code();
+    const SUBMIT: u8 = EventType::Submit.code();
+    const CANCEL: u8 = EventType::Cancel.code();
+    const FILL: u8 = EventType::Fill.code();
     const BID: i8 = 1;
     const ASK: i8 = -1;
 
@@ -601,16 +604,18 @@ mod tests {
         store_trades(root, &fills);
     }
 
-    /// The content of an events file that holds `events`.
+    /// The content of an events file that holds `events`, given with depth, size and gap
+    /// before their logs.
     fn events_file(events: &[Event]) -> Vec<u8> {
         let mut records = Records::new(&columns(Category::Events)).unwrap();
         for event in events {
             records.push(|row| {
                 row.u8(event.0);
                 row.i8(event.1);
-                for value in [event.2, event.3, event.4, event.5] {
-                    row.f32(value);
+                for value in [event.2, event.3, event.4] {
+                    row.f32(f64::from(value).ln_1p() as f32);
                 }
+                row.f32(event.5);
                 row.u8(event.6);
             });
         }
@@ -725,29 +730,84 @@ mod tests {
             summary.hours,
             [
                 report(0, Category::Events, built(3, 0, 1)),
-                report(0, Category::Features, built(1, 0, 1)),
-                report(0, Category::Targets, built(1, 0, 1)),
+                report(0, Category::Features, built(2, 0, 1)),
+                report(0, Category::Targets, built(2, 0, 1)),
             ]
         );
         let categories: Vec<_> = summary.builds.iter().map(|build| build.category).collect();
         assert_eq!(categories, Category::ALL);
 
-        // The grid point follows recorded event 1 of the hour, the fill that empties the best
-        // bid at 100. It leaves bids 2 @ 99 and asks 4 @ 101, 5 @ 102.
-        // The windows of the other five features are not full.
+        // The grid points follow recorded events 0 and 2 of the hour. The first, a fill of 1 of
+        // the 4 at the best bid, leaves bids 3 @ 100, 2 @ 99 and asks 4 @ 101, 5 @ 102. The
+        // last, the cancel of the ask at 101, leaves bids 2 @ 99, 7 @ 60 and asks 5 @ 102.
+        // The windows of four other features are not full. The realized volatility holds the
+        // mid change of -0.5 of the ask at 101 in the hour before, decayed by each fill since,
+        // then the -0.5 of the second fill and the 0.5 of the cancel.
         let nan = f32::NAN;
-        let features: [&[f32]; 1] = [&[2.0, -2.0 / 6.0, -7.0 / 11.0, nan, nan, nan, nan, nan]];
+        let decay = 0.5_f64.powf(1.0 / 500.0);
+        let first = (0.25 * decay).sqrt() as f32;
+        let last = (0.25 * decay * decay + 0.25 + 0.25).sqrt() as f32;
+        let ratio = |above: f64, below: f64| (above / below) as f32;
+        let features: [&[f32]; 2] = [
+            &[
+                1.0,
+                ratio(-1.0, 7.0),
+                ratio(-4.0, 14.0),
+                nan,
+                nan,
+                nan,
+                first,
+                nan,
+            ],
+            &[
+                3.0,
+                ratio(-3.0, 7.0),
+                ratio(4.0, 14.0),
+                nan,
+                nan,
+                nan,
+                last,
+                nan,
+            ],
+        ];
         assert_eq!(
             written(&summary, Category::Features),
             floats_file(Category::Features, &features)
         );
 
-        // The tenth fill after it is the last of the hour after, where the mid price becomes
-        // 101 from 100.
+        // The tenth fill after the first event is the ninth of the hour after, which leaves
+        // the mid at 100.5 as it was. The tenth after the last is the last of the hour after,
+        // where the mid price becomes 101 from 100.5.
         assert_eq!(
             written(&summary, Category::Targets),
-            floats_file(Category::Targets, &[&[1.0]])
+            floats_file(Category::Targets, &[&[0.0], &[0.5]])
         );
+    }
+
+    #[rstest]
+    fn test_features_and_targets_follow_their_own_stride(dir: TempDir) {
+        store_two_hours(dir.path());
+        store_hour_after(dir.path());
+
+        let summary = build(&dir, strides(20, 3, 1), &Category::ALL, 0..1, false).unwrap();
+
+        // Of the three recorded events, features follow event 0 and targets follow each
+        assert_eq!(
+            summary.hours,
+            [
+                report(0, Category::Events, built(3, 0, 1)),
+                report(0, Category::Features, built(1, 0, 1)),
+                report(0, Category::Targets, built(3, 0, 1)),
+            ]
+        );
+        let expected: [&[f32]; 3] = [&[0.0], &[1.0], &[0.5]];
+        assert_eq!(
+            written(&summary, Category::Targets),
+            floats_file(Category::Targets, &expected)
+        );
+        let text = |build: &BuildReport| fs::read_to_string(build.dir.join("config.json")).unwrap();
+        assert!(text(&summary.builds[1]).contains(r#""stride": 3 }"#));
+        assert!(text(&summary.builds[2]).contains(r#""stride": 1 }"#));
     }
 
     #[rstest]
@@ -963,8 +1023,8 @@ mod tests {
             summary.hours,
             [
                 report(0, Category::Events, built(3, 0, 1)),
-                report(0, Category::Features, built(1, 0, 1)),
-                report(0, Category::Targets, built(1, 0, 1)),
+                report(0, Category::Features, built(2, 0, 1)),
+                report(0, Category::Targets, built(2, 0, 1)),
             ]
         );
         let names = |category| -> Vec<String> {
@@ -974,11 +1034,11 @@ mod tests {
         assert_eq!(
             names(Category::Events),
             [
-                "kind",
+                "event_type",
                 "side",
-                "depth",
-                "size",
-                "gap_ms",
+                "log_depth",
+                "log_size",
+                "log_gap_ms",
                 "mid_change",
                 "at_best"
             ]
@@ -987,16 +1047,16 @@ mod tests {
             names(Category::Features),
             [
                 "spread",
-                "imbalance_1",
-                "imbalance_5",
-                "flow_imbalance_500",
-                "trade_imbalance_500",
-                "mid_change_500",
-                "volatility_500",
-                "elapsed_ms_500",
+                "imbalance_1_level",
+                "imbalance_5_levels",
+                "flow_imbalance_500_events",
+                "trade_imbalance_500_events",
+                "mid_change_500_events",
+                "realized_volatility_half_life_500_fills",
+                "elapsed_ms_500_events",
             ]
         );
-        assert_eq!(names(Category::Targets), ["mid_change"]);
+        assert_eq!(names(Category::Targets), ["mid_change_10_fills"]);
         for build in &summary.builds {
             let config = config(build.category, grid);
             assert_eq!(build.dir, store.dir(&config));
@@ -1004,6 +1064,6 @@ mod tests {
             assert_eq!(file, config.text());
         }
         let target = fs::read_to_string(summary.builds[2].dir.join("config.json")).unwrap();
-        assert!(target.contains(r#""params": { "clock": "trades", "horizon": 10 }"#));
+        assert!(target.contains(r#""params": { "clock": "trades", "horizon_fills": 10 }"#));
     }
 }
