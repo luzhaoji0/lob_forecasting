@@ -1,9 +1,12 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
+from torch import nn
 
+from lob_forecasting.config import MODELS
 from lob_forecasting.data import Builds
 
 CPU = torch.device("cpu")
@@ -11,6 +14,8 @@ CPU = torch.device("cpu")
 WHOLE = 1 << 20
 # Events per feature row and per target of the stored hours
 FEATURE_STRIDE, TARGET_STRIDE = 2, 1
+# Quantile intervals and sample rows of the scaling
+QUANTILES = (256, 4_000_000)
 TARGET_SCALE = "realized_volatility_half_life_500_fills"
 
 
@@ -34,6 +39,16 @@ CATEGORICAL_COLUMNS = {"event_type", "side", "at_best"}
 
 
 Hour = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+# Inputs of the network tests
+BATCH_SIZE, SEQ_LEN = 2, 64
+PREDICTION_POSITIONS = [15, 31, 63]
+EVENT_COLUMNS, FEATURE_COLUMNS = 7, 8
+
+
+def network_hp(model: str, **changes: float) -> dict[str, Any]:
+    """Settings of `model` from the configuration without dropout, with `changes`."""
+    return {**MODELS[model]["hp"], "dropout": 0.0, **changes}
 
 
 def definitions(dtype: np.dtype) -> list[dict[str, object]]:
@@ -108,3 +123,8 @@ def loader_hour(index: int, count: int, target_stride: int = TARGET_STRIDE) -> H
     targets = np.zeros(rows, dtype=DTYPES["targets"])
     targets["mid_change_10_fills"] = 10 * index + np.arange(rows)
     return events, features, targets
+
+
+def predict(model: nn.Module, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+    with torch.no_grad():
+        return model(**inputs, prediction_positions=torch.tensor(PREDICTION_POSITIONS))

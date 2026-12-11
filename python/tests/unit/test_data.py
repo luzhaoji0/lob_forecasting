@@ -8,6 +8,7 @@ import torch
 from support import (
     CPU,
     FEATURE_STRIDE,
+    QUANTILES,
     TARGET_SCALE,
     TARGET_STRIDE,
     WHOLE,
@@ -162,7 +163,7 @@ def test_scaling_is_fitted_on_first_use_and_kept(
     hours = {f"2026-01-01/0{index}": loader_hour(index, 12) for index in range(3)}
     builds = store_builds(tmp_path, hours)
 
-    dataset = Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE)
+    dataset = Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE, *QUANTILES)
 
     assert fits == []
     assert dataset.scaling is dataset.scaling
@@ -373,7 +374,7 @@ def test_hour_larger_than_a_shard_is_rejected(dataset: Dataset) -> None:
 def test_predict_every_off_the_target_stride_is_rejected(tmp_path: Path) -> None:
     hours = {f"2026-01-01/0{index}": loader_hour(index, 12, target_stride=2) for index in range(3)}
     builds = store_builds(tmp_path, hours, target_stride=2)
-    dataset = Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE)
+    dataset = Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE, *QUANTILES)
     sequencing = Sequencing(seq_len=6, burn_in_events=0, predict_every=3)
 
     with pytest.raises(ValueError, match="not a multiple of the target stride 2"):
@@ -391,7 +392,7 @@ def test_builds_with_different_depth_limits_are_rejected(
     path.write_text(json.dumps(config), encoding="utf-8")
 
     with pytest.raises(ValueError, match="differ in their depth limit"):
-        Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE)
+        Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE, *QUANTILES)
 
 
 def test_hour_with_rows_off_its_events_is_rejected(
@@ -404,7 +405,7 @@ def test_hour_with_rows_off_its_events_is_rejected(
 
     message = "12 events, which is 6 rows of features at stride 2, but its features have 5"
     with pytest.raises(ValueError, match=message):
-        Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE)
+        Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE, *QUANTILES)
 
 
 def test_too_few_hours_for_the_splits_are_rejected(
@@ -414,7 +415,7 @@ def test_too_few_hours_for_the_splits_are_rejected(
     builds = store_builds(tmp_path, hours)
 
     with pytest.raises(ValueError, match="2 stored hours do not hold"):
-        Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE)
+        Dataset.from_builds(builds, CPU, 1, 1, TARGET_SCALE, *QUANTILES)
 
 
 def test_find_build_needs_a_name_when_several_are_stored(
@@ -438,4 +439,4 @@ def test_target_scale_off_the_features_is_rejected(tmp_path: Path) -> None:
     builds = store_builds(tmp_path, hours)
 
     with pytest.raises(ValueError, match="target scale spread_5 is not a feature column"):
-        Dataset.from_builds(builds, CPU, 1, 1, "spread_5")
+        Dataset.from_builds(builds, CPU, 1, 1, "spread_5", *QUANTILES)

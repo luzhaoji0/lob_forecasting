@@ -23,15 +23,8 @@ CATEGORICAL = "categorical"
 VALUE_DTYPE = torch.float16
 TARGET_DTYPE = torch.float32
 
-# Quantiles of each feature column are kept at the probabilities i / QUANTILE_INTERVALS
-QUANTILE_INTERVALS = 256
-
 # Rank that stands for a missing feature value: the median
 MISSING_FEATURE_RANK = 0.5
-
-# Feature rows of the training hours that the quantiles are computed from, to within a factor
-# of 2
-QUANTILE_SAMPLE_ROWS = 4_000_000
 
 
 class Split(StrEnum):
@@ -63,7 +56,7 @@ class Scaling:
     event_mean: list[float]
     event_std: list[float]
     # Quantiles of each feature column over the training split, at the probabilities
-    # i / QUANTILE_INTERVALS, [feature columns][QUANTILE_INTERVALS + 1]
+    # i / intervals, [feature columns][intervals + 1]
     feature_quantiles: list[list[float]]
 
     def rank_features(self, values: Tensor) -> Tensor:
@@ -85,11 +78,14 @@ class Scaling:
         categorical: Collection[str],
         hours: range,
         device: torch.device,
+        quantile_intervals: int,
+        quantile_sample_rows: int,
     ) -> Self:
         """Return the scaling of the event and feature columns of `hours`, read one at a time.
 
-        The event columns named in `categorical` keep mean 0 and std 1. The quantiles are those
-        of a regular sample of the feature rows.
+        The event columns named in `categorical` keep mean 0 and std 1. The quantiles are taken
+        at the probabilities `i / quantile_intervals`, from every n-th feature row, with n
+        chosen so that between `quantile_sample_rows` and twice as many rows are used.
 
         Raises:
             ValueError: If a file holds rows of another type than its category in `dtypes`, or
@@ -105,7 +101,7 @@ class Scaling:
 
         # Every `step`-th row of every hour, so that an hour weighs as many rows as it holds
         counts = [len(np.load(files["features"][hour], mmap_mode="r")) for hour in hours]
-        step = max(1, sum(counts) // QUANTILE_SAMPLE_ROWS)
+        step = max(1, sum(counts) // quantile_sample_rows)
         sample = []
         for hour in hours:
             rows = _load_rows(files["features"][hour], dtypes["features"], device)
@@ -113,7 +109,7 @@ class Scaling:
         return cls(
             event_mean=torch.where(kept, 0.0, mean).tolist(),
             event_std=torch.where(kept, 1.0, std).tolist(),
-            feature_quantiles=_quantiles(torch.cat(sample)),
+            feature_quantiles=_quantiles(torch.cat(sample), quantile_intervals),
         )
 
 
@@ -171,6 +167,10 @@ class Dataset:
     device: torch.device
     # Feature column the targets are divided by
     target_scale: str
+    # Intervals between the feature quantiles of the scaling, and the feature rows they are
+    # computed from, to within a factor of 2
+    quantile_intervals: int
+    quantile_sample_rows: int
     hour_start_ms: tuple[int, ...]
     # Positions in `hour_start_ms` of the hours of each split
     splits: dict[Split, range]
@@ -192,6 +192,8 @@ class Dataset:
         validation_hours: int,
         test_hours: int,
         target_scale: str,
+        quantile_intervals: int,
+        quantile_sample_rows: int,
         start_ms: int | None = None,
         end_ms: int | None = None,
     ) -> Self:
@@ -240,6 +242,8 @@ class Dataset:
             categorical_events=frozenset(_categorical_columns(configs["events"])),
             device=device,
             target_scale=target_scale,
+            quantile_intervals=quantile_intervals,
+            quantile_sample_rows=quantile_sample_rows,
             hour_start_ms=tuple(starts),
             splits=splits,
             files=files,
@@ -259,7 +263,15 @@ class Dataset:
             ValueError: If a file holds rows in a byte order that is not native.
         """
         hours = self.splits[Split.TRAIN]
-        return Scaling.fit(self.files, self.dtypes, self.categorical_events, hours, self.device)
+        return Scaling.fit(
+            self.files,
+            self.dtypes,
+            self.categorical_events,
+            hours,
+            self.device,
+            self.quantile_intervals,
+            self.quantile_sample_rows,
+        )
 
     def window(self, split: Split) -> dict[str, object]:
         """Return the first and last hour of a split, as UTC times, and their number."""
@@ -379,6 +391,8 @@ def open_dataset(
         data["validation_hours"],
         data["test_hours"],
         data["target_scale"],
+        data["quantile_intervals"],
+        data["quantile_sample_rows"],
         _ms(data["start"]),
         _ms(data["end"]),
     )
@@ -784,19 +798,19 @@ def _scaled(values: Tensor, mean: Tensor, std: Tensor) -> Tensor:
     return ((values - mean) / std).nan_to_num(0.0)
 
 
-def _quantiles(values: Tensor) -> list[list[float]]:
+def _quantiles(values: Tensor, intervals: int) -> list[list[float]]:
     """Return the quantiles of the finite values of each column.
 
-    The quantiles are taken at the probabilities `i / QUANTILE_INTERVALS`; a column without a
-    finite value has quantiles of 0.
+    The quantiles are taken at the probabilities `i / intervals`; a column without a finite
+    value has quantiles of 0.
     """
     quantiles = []
     for column in values.unbind(dim=1):
         ordered = column[column.isfinite()].sort().values
         if len(ordered) == 0:
-            quantiles.append([0.0] * (QUANTILE_INTERVALS + 1))
+            quantiles.append([0.0] * (intervals + 1))
             continue
-        places = torch.linspace(0, len(ordered) - 1, QUANTILE_INTERVALS + 1, dtype=torch.float64)
+        places = torch.linspace(0, len(ordered) - 1, intervals + 1, dtype=torch.float64)
         quantiles.append(ordered[places.round().long().to(ordered.device)].tolist())
     return quantiles
 
@@ -804,16 +818,17 @@ def _quantiles(values: Tensor) -> list[list[float]]:
 def _ranks(values: Tensor, quantiles: Tensor) -> Tensor:
     """Return the rank of each value among the quantiles of its column, `[rows, columns]`.
 
-    `quantiles` holds the rising quantiles of each column, `[columns][QUANTILE_INTERVALS + 1]`.
+    `quantiles` holds the rising quantiles of each column, `[columns][intervals + 1]`.
     """
+    intervals = quantiles.shape[1] - 1
     columns = values.T.contiguous()
     # The quantiles below and above each value; a value outside all of them takes the outer two
-    above = torch.searchsorted(quantiles, columns).clamp(1, QUANTILE_INTERVALS)
+    above = torch.searchsorted(quantiles, columns).clamp(1, intervals)
     lower = quantiles.gather(1, above - 1)
     width = quantiles.gather(1, above) - lower
     # Quantiles that many rows share have no width; a value there has the share below them
     share = ((columns - lower) / width.clamp(min=torch.finfo(width.dtype).tiny)).clamp(0.0, 1.0)
-    ranks = (above - 1 + share) / QUANTILE_INTERVALS
+    ranks = (above - 1 + share) / intervals
     return torch.where(columns.isnan(), MISSING_FEATURE_RANK, ranks).T
 
 
