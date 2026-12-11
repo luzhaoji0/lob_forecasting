@@ -140,9 +140,19 @@ Documentation, comments, READMEs and this file are terse, factual and impersonal
 - Rust uses rustdoc in the indicative mood ("Returns the best bid."). The first line is a
   one-sentence summary. Use `# Errors` on fallible functions, starting with "Returns an error
   if", and `# Panics` only when the function can panic, starting with "Panics if".
-- Python uses Google-style docstrings in the imperative mood ("Return the best bid."), with
-  `Args:`, `Returns:` and `Raises:` sections where they apply. Types belong in the signature, not
-  in the docstring.
+- Python uses Google-style docstrings. The summary line of a function is in the imperative mood
+  ("Return the best bid."); a class or property is summarized as a noun phrase for what it holds
+  ("Best bid in ticks."). Types belong in the signature, not in the docstring. Most docstrings
+  are the summary line alone, with a sentence or two added only for what the name, types and
+  summary leave unsaid: units, tensor shapes, ordering, edge cases.
+- Sections, in this order, only where they add to the summary:
+  - `Args:` when a parameter needs more than its name and type; it then lists every parameter
+    (ruff checks that none is missing).
+  - `Returns:` or `Yields:` when the value needs more than the summary says.
+  - `Raises:` on a public function or class that raises to a caller, with every exception,
+    including those raised by the package's functions that it calls.
+- A dataclass field, like a setting, gets a comment above it only when its name and type leave
+  its meaning, unit or shape unclear. Do not list fields under `Attributes:`.
 - Test functions need no documentation; their names state the behavior under test.
 
 ### Comments
