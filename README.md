@@ -47,6 +47,19 @@ lob preprocess targets --symbol BTC --tick 1 --max-depth-ticks 20 \
 lob preprocess list
 ```
 
+## Training
+
+`lob_forecasting.train` trains one of three networks on the builds under `data/preprocessed/`:
+`event_transformer` reads the events, `feature_perceptron` the features, and `flow_fusion`
+both. Each run writes its settings, its scores per epoch, its best weights and a TensorBoard
+event file to `runs/<UTC start time>/`. Compiled kernels are kept under
+`.torchinductor_cache/` and reused by later runs.
+
+```bash
+uv run --project python python -m lob_forecasting.train --model flow_fusion
+uv run --project python tensorboard --logdir runs
+```
+
 ## License
 
 [MIT](LICENSE)

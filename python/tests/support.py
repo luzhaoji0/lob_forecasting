@@ -3,11 +3,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 
 from lob_forecasting.config import MODELS
 from lob_forecasting.data import Builds
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")
 
 CPU = torch.device("cpu")
 # Shard size that holds every split of the loader tests at once
@@ -44,6 +47,8 @@ Hour = tuple[np.ndarray, np.ndarray, np.ndarray]
 BATCH_SIZE, SEQ_LEN = 2, 64
 PREDICTION_POSITIONS = [15, 31, 63]
 EVENT_COLUMNS, FEATURE_COLUMNS = 7, 8
+
+HOUR_EVENTS = 640
 
 
 def network_hp(model: str, **changes: float) -> dict[str, Any]:
@@ -122,6 +127,24 @@ def loader_hour(index: int, count: int, target_stride: int = TARGET_STRIDE) -> H
     rows = -(-count // target_stride)
     targets = np.zeros(rows, dtype=DTYPES["targets"])
     targets["mid_change_10_fills"] = 10 * index + np.arange(rows)
+    return events, features, targets
+
+
+def training_hour(seed: int) -> Hour:
+    """An hour whose target is the side of its event; `imbalance_1_level` holds the side of the
+    event of each feature row."""
+    rng = np.random.default_rng(seed)
+    events = np.zeros(HOUR_EVENTS, dtype=DTYPES["events"])
+    events["event_type"] = rng.integers(0, 3, HOUR_EVENTS)
+    events["side"] = rng.choice([-1, 1], HOUR_EVENTS)
+    events["log_size"] = rng.exponential(1.0, HOUR_EVENTS)
+    rows = -(-HOUR_EVENTS // FEATURE_STRIDE)
+    features = np.zeros(rows, dtype=DTYPES["features"])
+    features["spread"] = rng.normal(size=rows)
+    features["imbalance_1_level"] = events["side"][::FEATURE_STRIDE]
+    features[TARGET_SCALE] = 1.0
+    targets = np.zeros(-(-HOUR_EVENTS // TARGET_STRIDE), dtype=DTYPES["targets"])
+    targets["mid_change_10_fills"] = events["side"][::TARGET_STRIDE]
     return events, features, targets
 
 

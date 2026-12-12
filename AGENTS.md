@@ -19,7 +19,8 @@ crates/pyo3/            lob-forecasting-pyo3: the single PyO3 extension, built a
 python/pyproject.toml   Python project (uv + maturin); its environment is python/.venv
 python/lob_forecasting/ Python package
 python/tests/           pytest suite
-checkpoints/released/   the only model artifacts that may be committed
+runs/                   training runs, one directory per run; git-ignored
+.torchinductor_cache/   kernels compiled by training, reused across runs; git-ignored
 data_manifests/         manifests of the vendor data under $HOME/data
 data/preprocessed/      arrays built by `lob preprocess`; git-ignored
 Makefile                every routine command; run `make help`
@@ -85,8 +86,10 @@ Run commands from the repository root through `make`; `make help` lists every ta
   derived is written elsewhere and must be reproducible from the vendor data plus code in this
   repo.
 - Never write market data, caches, run outputs or model checkpoints into the git tree, except the
-  arrays that `lob preprocess` builds under the git-ignored `data/preprocessed/`. Do not commit data
-  samples larger than a few kilobytes; test fixtures are small and hand-checked.
+  arrays that `lob preprocess` builds under the git-ignored `data/preprocessed/`, the training
+  runs under the git-ignored `runs/` and the compiled kernels under the git-ignored
+  `.torchinductor_cache/`. Do not commit data samples larger than a few kilobytes; test fixtures
+  are small and hand-checked.
 - Do not run large data pulls unless explicitly asked. Vendor APIs are metered in credits and
   money. Small pulls for debugging (minutes of data, not days) are fine; state the expected cost
   before anything larger and wait for a go-ahead.

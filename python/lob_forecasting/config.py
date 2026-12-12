@@ -1,5 +1,6 @@
-"""Data and model settings of a training run."""
+"""Data, model and training settings of a training run."""
 
+from copy import deepcopy
 from typing import Any
 
 DATA: dict[str, Any] = {
@@ -25,6 +26,16 @@ DATA: dict[str, Any] = {
 
 MODELS: dict[str, dict[str, Any]] = {
     "event_transformer": {
+        "batch_size": 128,
+        "seq_len": 2048,
+        # One event in this many is predicted, a multiple of the stride of the targets build;
+        # None for that stride
+        "predict_every": 1,
+        # Events at the start of a sequence that are not predicted: the receptive field of the
+        # layers, so every predicted event sees a full window in each
+        "burn_in_events": 254,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
         "hp": {
             "width": 16,
             "layers": 2,
@@ -43,6 +54,12 @@ MODELS: dict[str, dict[str, Any]] = {
         },
     },
     "feature_perceptron": {
+        "batch_size": 2048,
+        "seq_len": 128,
+        "predict_every": 1,
+        "burn_in_events": 0,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
         "hp": {
             # Bins of the piecewise linear encoding of the rank of each feature
             "feature_bins": 16,
@@ -53,6 +70,12 @@ MODELS: dict[str, dict[str, Any]] = {
         },
     },
     "flow_fusion": {
+        "batch_size": 2048,
+        "seq_len": 128,
+        "predict_every": 1,
+        "burn_in_events": 0,
+        "lr": 3e-4,
+        "weight_decay": 0.01,
         "hp": {
             "width": 16,
             "layers": 2,
@@ -74,3 +97,28 @@ MODELS: dict[str, dict[str, Any]] = {
         },
     },
 }
+
+TRAINING: dict[str, Any] = {
+    "max_epochs": 20,
+    # Error of a scaled target beyond which the loss grows linearly instead of quadratically
+    "huber_delta": 1.0,
+    # Epochs without a lower validation loss before training stops
+    "early_stopping_patience": 2,
+    # Share of the lowest validation loss so far by which a new one must be lower to count
+    "early_stopping_min_improvement": 0.001,
+    # Optimizer steps between two points of the per-step curves
+    "log_every_steps": 10,
+    # GPU memory the process may take
+    "gpu_memory_gb": 9.0,
+}
+
+
+def resolve(model: str) -> dict[str, Any]:
+    """Return a copy of the configuration of `model`.
+
+    Raises:
+        KeyError: If `model` is not in `MODELS`.
+    """
+    if model not in MODELS:
+        raise KeyError(f"unknown model {model!r}; choose from {sorted(MODELS)}")
+    return deepcopy(MODELS[model])

@@ -20,10 +20,10 @@ python/lob_forecasting/*.pyd
 .env
 local/
 
-# Data and model artifacts
-data/
-/checkpoints/*
-!/checkpoints/released/
+# Data, training runs and compiled kernels
+/data/
+/runs/
+/.torchinductor_cache/
 
 # Editors and OS
 .idea/
