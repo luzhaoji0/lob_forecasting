@@ -28,14 +28,14 @@ MODELS: dict[str, dict[str, Any]] = {
     "event_transformer": {
         "batch_size": 128,
         "seq_len": 2048,
-        # One event in this many is predicted, a multiple of the stride of the targets build;
-        # None for that stride
         "predict_every": 1,
         # Events at the start of a sequence that are not predicted: the receptive field of the
         # layers, so every predicted event sees a full window in each
         "burn_in_events": 254,
         "lr": 3e-4,
         "weight_decay": 0.01,
+        # Error of a scaled target beyond which the loss grows linearly instead of quadratically
+        "huber_delta": 1.0,
         "hp": {
             "width": 16,
             "layers": 2,
@@ -60,6 +60,8 @@ MODELS: dict[str, dict[str, Any]] = {
         "burn_in_events": 0,
         "lr": 3e-4,
         "weight_decay": 0.01,
+        # Error of a scaled target beyond which the loss grows linearly instead of quadratically
+        "huber_delta": 1.0,
         "hp": {
             # Bins of the piecewise linear encoding of the rank of each feature
             "feature_bins": 16,
@@ -76,6 +78,8 @@ MODELS: dict[str, dict[str, Any]] = {
         "burn_in_events": 0,
         "lr": 3e-4,
         "weight_decay": 0.01,
+        # Error of a scaled target beyond which the loss grows linearly instead of quadratically
+        "huber_delta": 1.0,
         "hp": {
             "width": 16,
             "layers": 2,
@@ -96,12 +100,36 @@ MODELS: dict[str, dict[str, Any]] = {
             "dropout": 0.1,
         },
     },
+    "gbt": {
+        # The rows are those of the events that sequences of these settings predict
+        "seq_len": 128,
+        "predict_every": 50,
+        "burn_in_events": 0,
+        # Host memory the rows of all splits may take when held at once; beyond it XGBoost is
+        # handed one hour at a time
+        "table_gb": 1.0,
+        "max_rounds": 1000,
+        # Rounds without a lower validation loss before boosting stops
+        "early_stopping_rounds": 50,
+        # Huber threshold the splits are scored with, in units of the scaled target
+        "huber_delta": 1.0,
+        # Parameters of XGBoost
+        "params": {
+            "objective": "reg:pseudohubererror",
+            "huber_slope": 1.0,
+            "eval_metric": "mphe",
+            "tree_method": "hist",
+            "device": "cuda",
+            "max_bin": 256,
+            "max_depth": 6,
+            "learning_rate": 0.1,
+            "subsample": 0.8,
+        },
+    },
 }
 
-TRAINING: dict[str, Any] = {
+NETWORK_TRAINING: dict[str, Any] = {
     "max_epochs": 20,
-    # Error of a scaled target beyond which the loss grows linearly instead of quadratically
-    "huber_delta": 1.0,
     # Epochs without a lower validation loss before training stops
     "early_stopping_patience": 2,
     # Share of the lowest validation loss so far by which a new one must be lower to count

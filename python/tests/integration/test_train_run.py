@@ -6,7 +6,7 @@ import torch
 from support import FEATURE_STRIDE, TARGET_SCALE, TARGET_STRIDE, needs_cuda
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-from lob_forecasting.config import DATA, TRAINING, resolve
+from lob_forecasting.config import DATA, NETWORK_TRAINING, resolve
 from lob_forecasting.data import open_dataset
 from lob_forecasting.train import NETWORKS, input_description, load_checkpoint_model, train_run
 
@@ -38,7 +38,7 @@ def run_dir(network: str, training_root: Path, tmp_path_factory: pytest.TempPath
         network,
         cfg,
         data,
-        dict(TRAINING, max_epochs=6, gpu_memory_gb=1.0),
+        dict(NETWORK_TRAINING, max_epochs=6, gpu_memory_gb=1.0),
         preprocessed_dir=training_root,
         runs_dir=tmp_path_factory.mktemp("train") / "runs",
         compile_model=False,

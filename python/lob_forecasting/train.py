@@ -1,10 +1,11 @@
-"""Training run of a network on the preprocessed builds.
+"""Training run of a model on the preprocessed builds.
 
     python -m lob_forecasting.train --model flow_fusion --seed 1
 
-Trains one network and scores its best weights on the test split. Writes the run to
-`runs/<UTC start time>/`: `config.json`, `metrics.jsonl`, `best.pt` and a TensorBoard event
-file. The settings are in `config.DATA`, `config.MODELS` and `config.TRAINING`.
+Trains one network, or the gradient-boosted trees of `gbt` with `--model gbt`, and scores its
+best weights on the test split. A network run writes to `runs/<UTC start time>/`:
+`config.json`, `metrics.jsonl`, `best.pt` and a TensorBoard event file. The settings are in
+`config.DATA`, `config.MODELS` and `config.NETWORK_TRAINING`.
 """
 
 import argparse
@@ -13,7 +14,6 @@ import json
 import logging
 import os
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -24,9 +24,9 @@ from torch.nn import functional
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.tensorboard.summary import hparams
 
-from lob_forecasting.config import DATA, TRAINING, resolve
+from lob_forecasting import gbt
+from lob_forecasting.config import DATA, MODELS, NETWORK_TRAINING, resolve
 from lob_forecasting.data import (
-    CATEGORIES,
     PREPROCESSED_DIR,
     Batch,
     Builds,
@@ -40,6 +40,7 @@ from lob_forecasting.event_transformer import EventTransformer
 from lob_forecasting.feature_perceptron import FeaturePerceptron
 from lob_forecasting.flow_fusion import FlowFusion
 from lob_forecasting.metrics import RunningMetrics
+from lob_forecasting.runs import RUNS_DIR, build_names, start_run
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +54,7 @@ NETWORKS: dict[str, type[Network]] = {
 }
 
 
-RUNS_DIR = Path("runs")
 COMPILE_CACHE_DIR = Path(".torchinductor_cache")
-RUN_NAME_FORMAT = "%Y-%m-%d_%H%M%S"
 
 
 class RegressionEngine:
@@ -275,7 +274,7 @@ def input_description(builds: Builds, dataset: Dataset, cfg: dict[str, Any]) -> 
     sequencing of the model configuration `cfg`, the target scale and the scaling.
     """
     return {
-        "builds": _build_names(builds),
+        "builds": build_names(builds),
         "event_columns": list(dataset.event_columns),
         "feature_columns": list(dataset.feature_columns),
         "feature_stride": dataset.feature_stride,
@@ -288,29 +287,6 @@ def input_description(builds: Builds, dataset: Dataset, cfg: dict[str, Any]) -> 
         "target_scale": dataset.target_scale,
         "scaling": vars(dataset.scaling),
     }
-
-
-def _build_names(builds: Builds) -> dict[str, str]:
-    return {category: getattr(builds, category).name for category in CATEGORIES}
-
-
-def start_run(runs_dir: Path, settings: dict[str, Any], builds: Builds, dataset: Dataset) -> Path:
-    """Create the directory of a run, `runs_dir/<UTC start time>/`, and return it.
-
-    Its `config.json` holds the settings, the builds and the hours of each split.
-
-    Raises:
-        FileExistsError: If a run directory of the same second exists.
-    """
-    run_dir = runs_dir / datetime.now(UTC).strftime(RUN_NAME_FORMAT)
-    run_dir.mkdir(parents=True)
-    record = {
-        "settings": settings,
-        "builds": _build_names(builds),
-        "hours": {split: dataset.window(split) for split in Split},
-    }
-    (run_dir / "config.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    return run_dir
 
 
 def train_run(
@@ -327,9 +303,9 @@ def train_run(
     """Train one network, score its best checkpoint on the test split, and return the run dir.
 
     `model` names a network of `NETWORKS` and `cfg` is its configuration; `data` and
-    `training` are settings in the form of `config.DATA` and `config.TRAINING`. The run directory,
-    `runs_dir/<UTC start time>/`, holds `config.json` with the settings, the builds and the
-    hours of each split, and the outputs of `RegressionEngine`.
+    `training` are settings in the form of `config.DATA` and `config.NETWORK_TRAINING`. The run
+    directory, `runs_dir/<UTC start time>/`, holds `config.json` with the settings, the builds
+    and the hours of each split, and the outputs of `RegressionEngine`.
 
     Raises:
         KeyError: If `model` is not a network.
@@ -367,7 +343,7 @@ def train_run(
         lr=cfg["lr"],
         weight_decay=cfg["weight_decay"],
         max_epochs=training["max_epochs"],
-        huber_delta=training["huber_delta"],
+        huber_delta=cfg["huber_delta"],
         min_improvement=training["early_stopping_min_improvement"],
         log_every_steps=training["log_every_steps"],
         run_dir=run_dir,
@@ -446,7 +422,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--model", default="flow_fusion", choices=sorted(NETWORKS))
+    parser.add_argument("--model", default="flow_fusion", choices=sorted(MODELS))
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--start", help="first hour, UTC date or RFC 3339 time, inclusive")
     parser.add_argument("--end", help="end of the hours, exclusive")
@@ -455,13 +431,18 @@ def main() -> None:
     parser.add_argument("--no-compile", action="store_true", help="run the model uncompiled")
     parser.add_argument("--gpu-memory-gb", type=float, help="override the GPU memory cap")
     args = parser.parse_args()
+    if args.model not in NETWORKS and (args.max_epochs or args.no_compile or args.gpu_memory_gb):
+        parser.error("--max-epochs, --no-compile and --gpu-memory-gb apply only to the networks")
     data = dict(DATA)
     data["start"] = args.start or data["start"]
     data["end"] = args.end or data["end"]
-    training = dict(TRAINING)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    if args.model == "gbt":
+        gbt.train_run(resolve("gbt"), data, seed=args.seed, runs_dir=args.runs_dir)
+        return
+    training = dict(NETWORK_TRAINING)
     training["max_epochs"] = args.max_epochs or training["max_epochs"]
     training["gpu_memory_gb"] = args.gpu_memory_gb or training["gpu_memory_gb"]
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     train_run(
         args.model,
         resolve(args.model),
