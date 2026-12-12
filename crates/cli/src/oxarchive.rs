@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use lob_forecasting_oxarchive::{
     Budget, Client, Credential, Dataset, Entry, Instrument, Plan, Replayer, Replays, RetryPolicy,
-    Store, pull,
+    Store, Transfer, pull,
     verify::{self, CheckpointStatus, FileStatus},
 };
 
@@ -194,11 +194,11 @@ fn run_pull(args: PullArgs) -> anyhow::Result<()> {
     };
     let budget = Budget::new(max_credits);
     let mut totals = Totals::default();
-    let mut on_stored = |entry: &Entry| {
+    let mut on_stored = |entry: &Entry, transfer: Transfer| {
         totals.add(entry);
         println!(
-            "  {}: {} rows, {} bytes, {} pages or messages, {} credits",
-            entry.path, entry.rows, entry.bytes, entry.pages, entry.credits
+            "  {}: {} rows, {} pages or messages, {} credits",
+            entry.path, entry.rows, transfer.pages, transfer.credits
         );
     };
     let result = pull::run(
@@ -211,10 +211,9 @@ fn run_pull(args: PullArgs) -> anyhow::Result<()> {
         &mut on_stored,
     );
     println!(
-        "{} files, {} rows, {} bytes stored; {} of {max_credits} credits spent",
+        "{} files, {} rows stored; {} of {max_credits} credits spent",
         totals.files,
         totals.rows,
-        totals.bytes,
         budget.spent()
     );
     result.context("pull stopped early; run the same command again to resume")
@@ -229,20 +228,20 @@ fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
     } = args.target.resolve()?;
     let (mut intact, mut unrecorded, mut problems) = (0_u64, 0_u64, 0_u64);
 
-    for (_, entry) in verify::recorded(&store, &instrument, &datasets, &window)? {
+    for (partition, entry) in verify::recorded(&store, &instrument, &datasets, &window)? {
         let Some(entry) = entry else {
             unrecorded += 1;
             continue;
         };
-        let problem = match verify::check_file(&store.data_root, &entry)? {
+        let problem = match verify::check_file(&store.data_root, partition.dataset(), &entry)? {
             FileStatus::Intact => {
                 intact += 1;
                 continue;
             }
             FileStatus::Missing => "missing",
-            FileStatus::SizeDiffers => "size differs from the manifest",
-            FileStatus::DigestDiffers => "SHA-256 differs from the manifest",
             FileStatus::RowCountDiffers => "row count differs from the manifest",
+            FileStatus::ContentDiffers => "content differs from the manifest",
+            FileStatus::Unreadable => "cannot be decoded",
         };
         problems += 1;
         println!("  {}: {problem}", entry.path);
@@ -289,14 +288,12 @@ fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
 struct Totals {
     files: u64,
     rows: u64,
-    bytes: u64,
 }
 
 impl Totals {
     fn add(&mut self, entry: &Entry) {
         self.files += 1;
         self.rows += entry.rows;
-        self.bytes += entry.bytes;
     }
 }
 

@@ -102,9 +102,10 @@ Run commands from the repository root through `make`; `make help` lists every ta
   `data_manifests/`, mirroring the data tree
   (`data_manifests/<vendor>/<venue>/<market type>/<instrument>/...`). The manifests are committed;
   the data is not.
-- A manifest records, for each data file, its relative path, SHA-256, size, row count, covered
-  time range and the source request (route, parameters, API version): enough to verify a local
-  copy and to pull it again.
+- A manifest records, for each data file, its relative path, row count, covered time and block
+  range, a SHA-256 of its rows and the vendor data it holds (dataset, symbol, window, API
+  version): enough to verify a local copy and to pull it again. It records nothing that depends
+  on how the file was encoded or fetched; `data_manifests/README.md` defines the row digest.
 - Manifests are produced only by the tooling that writes the data. Never edit one by hand, and
   never write data without updating its manifest. Commit manifest changes together with the work
   that depends on the new data.

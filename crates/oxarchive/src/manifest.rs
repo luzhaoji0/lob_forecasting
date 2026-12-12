@@ -1,6 +1,8 @@
 //! Manifests of downloaded data files.
 //!
-//! A manifest is a JSON Lines file with one [`Entry`] per data file, sorted by path.
+//! A manifest is a JSON Lines file with one [`Entry`] per data file, sorted by path. An entry
+//! records only what any correct download of the same vendor data reproduces: the rows, their
+//! coverage and their content digest, never how the file was encoded or fetched.
 
 use std::{
     collections::BTreeMap,
@@ -12,43 +14,49 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    client::API_VERSION,
     error::Error,
+    layout::{Instrument, Partition},
     writer::{FileSummary, tmp_path},
 };
 
-/// The request that produced a data file: a REST route repeated page by page until the window is
-/// exhausted, or a WebSocket replay of `channel` over the window.
+/// The vendor data a file holds: one dataset of one symbol over one partition window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SourceRequest {
-    /// Route template, with `{symbol}` in place of the venue symbol, or the WebSocket path.
-    pub route: String,
-    /// WebSocket channel replayed; `None` for a REST route.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel: Option<String>,
+pub struct Source {
+    /// Dataset directory under the instrument, such as `l4_book/diffs`.
+    pub dataset: String,
     /// Venue symbol.
     pub symbol: String,
-    /// First millisecond requested.
+    /// First millisecond of the partition.
     pub start_ms: i64,
-    /// Last millisecond requested, inclusive.
+    /// Last millisecond of the partition, inclusive.
     pub end_ms: i64,
-    /// Page size; `None` for a replay, whose batch size the server chooses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<u32>,
-    /// Value of the `0xArchive-Version` header.
+    /// Value of the `0xArchive-Version` header the data was served under.
     pub api_version: String,
 }
 
-/// One data file: what it holds, how to verify it and how to pull it again.
+impl Source {
+    /// Returns the source of the data file of `partition`.
+    #[must_use]
+    pub fn new(partition: Partition, instrument: &Instrument) -> Self {
+        let window = partition.window();
+        Self {
+            dataset: partition.dataset().dir().to_owned(),
+            symbol: instrument.symbol().to_owned(),
+            start_ms: window.start_ms,
+            end_ms: window.end_ms,
+            api_version: API_VERSION.to_owned(),
+        }
+    }
+}
+
+/// One data file: what it holds and how to verify it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     /// Path of the data file relative to the data root, with `/` separators.
     pub path: String,
-    /// SHA-256 of the file as lowercase hexadecimal.
-    pub sha256: String,
-    /// File size in bytes.
-    pub bytes: u64,
     /// Number of Parquet rows.
     pub rows: u64,
     /// Earliest and latest record time in Unix milliseconds; `None` for an empty file.
@@ -56,35 +64,23 @@ pub struct Entry {
     /// Lowest and highest block number, for datasets that carry one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_range: Option<(u64, u64)>,
-    /// Request that produced the file.
-    pub request: SourceRequest,
-    /// Number of pages fetched, or of replay messages received while the file was written.
-    pub pages: u32,
-    /// Credits billed for the pages; for a replay, the documented upper bound of one credit per
-    /// message.
-    pub credits: u64,
+    /// SHA-256 of the rows as [`crate::content`] encodes them, as lowercase hexadecimal.
+    pub content_sha256: String,
+    /// Vendor data the file holds.
+    pub source: Source,
 }
 
 impl Entry {
-    /// Creates the entry of the finished data file at `path`, relative to the data root.
+    /// Creates the entry of the finished data file of `partition`.
     #[must_use]
-    pub fn new(
-        path: String,
-        file: FileSummary,
-        request: SourceRequest,
-        pages: u32,
-        credits: u64,
-    ) -> Self {
+    pub fn new(partition: Partition, instrument: &Instrument, file: FileSummary) -> Self {
         Self {
-            path,
-            sha256: file.sha256,
-            bytes: file.bytes,
+            path: partition.data_path(instrument),
             rows: file.rows,
             ts_ms_range: file.ts_ms_range,
             block_range: file.block_range,
-            request,
-            pages,
-            credits,
+            content_sha256: file.content_sha256,
+            source: Source::new(partition, instrument),
         }
     }
 }
@@ -177,14 +173,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::layout::Dataset;
 
     const DIFFS_LINE: &str = concat!(
         r#"{"path":"0xarchive/hyperliquid/perp/BTC-USD/l4_book/diffs/2026-11-10/15.parquet","#,
-        r#""sha256":"ab12","bytes":1024,"rows":4,"#,
-        r#""ts_ms_range":[1794322800020,1794322800999],"block_range":[1216267659,1216267700],"#,
-        r#""request":{"route":"/v1/hyperliquid/orderbook/{symbol}/l4/diffs","symbol":"BTC","#,
-        r#""start_ms":1794322800000,"end_ms":1794326399999,"limit":10000,"#,
-        r#""api_version":"2026-10-01"},"pages":2,"credits":3}"#,
+        r#""rows":4,"ts_ms_range":[1794322800020,1794322800999],"#,
+        r#""block_range":[1216267659,1216267700],"content_sha256":"ab12","#,
+        r#""source":{"dataset":"l4_book/diffs","symbol":"BTC","#,
+        r#""start_ms":1794322800000,"end_ms":1794326399999,"api_version":"2026-10-01"}}"#,
     );
 
     #[fixture]
@@ -194,28 +190,16 @@ mod tests {
 
     fn entry(hour: u32) -> Entry {
         let start_ms = 1_794_268_800_000 + i64::from(hour) * 3_600_000;
+        let partition = Partition::containing(Dataset::L4Diffs, start_ms).unwrap();
         Entry::new(
-            format!(
-                "0xarchive/hyperliquid/perp/BTC-USD/l4_book/diffs/2026-11-10/{hour:02}.parquet"
-            ),
+            partition,
+            &Instrument::new("BTC").unwrap(),
             FileSummary {
-                sha256: "ab12".to_owned(),
-                bytes: 1024,
+                content_sha256: "ab12".to_owned(),
                 rows: 4,
                 ts_ms_range: Some((start_ms + 20, start_ms + 999)),
                 block_range: Some((1_216_267_659, 1_216_267_700)),
             },
-            SourceRequest {
-                route: "/v1/hyperliquid/orderbook/{symbol}/l4/diffs".to_owned(),
-                symbol: "BTC".to_owned(),
-                start_ms,
-                end_ms: start_ms + 3_599_999,
-                channel: None,
-                limit: Some(10_000),
-                api_version: "2026-10-01".to_owned(),
-            },
-            2,
-            3,
         )
     }
 
@@ -261,7 +245,7 @@ mod tests {
         let hours: Vec<i64> = Manifest::load(&path)
             .unwrap()
             .entries()
-            .map(|entry| (entry.request.start_ms - 1_794_268_800_000) / 3_600_000)
+            .map(|entry| (entry.source.start_ms - 1_794_268_800_000) / 3_600_000)
             .collect();
         assert_eq!(hours, [3, 9, 15]);
     }

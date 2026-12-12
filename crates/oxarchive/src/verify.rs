@@ -8,31 +8,34 @@ use std::{
     path::Path,
 };
 
+use arrow_array::Array;
 use lob_forecasting_core::l4_book::{L4Book, Order, Side};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::{
+    content::ContentHasher,
     error::Error,
     layout::{Dataset, Instrument, Partition},
     manifest::{Entry, Manifest},
     pull::Store,
     reader::{Checkpoint, DiffReader},
-    writer,
+    table,
 };
 
 /// How a data file compares with its manifest entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileStatus {
-    /// Size, SHA-256 and row count match the entry.
+    /// Row count and content digest match the entry.
     Intact,
     /// The file does not exist.
     Missing,
-    /// The file size differs from the entry.
-    SizeDiffers,
-    /// The SHA-256 differs from the entry.
-    DigestDiffers,
     /// The number of Parquet rows differs from the entry.
     RowCountDiffers,
+    /// The rows differ from the entry's content digest.
+    ContentDiffers,
+    /// The file cannot be decoded as Parquet holding the columns of its dataset, as when it is
+    /// truncated or its bytes are corrupted.
+    Unreadable,
 }
 
 /// Returns each partition of `datasets` that overlaps `window`, a half-open range of Unix
@@ -66,30 +69,53 @@ pub fn recorded(
     Ok(partitions)
 }
 
-/// Compares the data file of `entry` under `data_root` with what the entry records.
+/// Compares the data file of `entry`, a file of `dataset` under `data_root`, with what the entry
+/// records.
+///
+/// The content digest covers the columns of `dataset` only; other columns in the file are
+/// ignored.
 ///
 /// # Errors
 ///
-/// Returns an error if the file exists but cannot be read.
-pub fn check_file(data_root: &Path, entry: &Entry) -> Result<FileStatus, Error> {
+/// Returns an error if the file exists but cannot be opened.
+pub fn check_file(data_root: &Path, dataset: Dataset, entry: &Entry) -> Result<FileStatus, Error> {
     let path = data_root.join(&entry.path);
-    let mut file = match File::open(&path) {
+    let file = match File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileStatus::Missing),
         Err(e) => return Err(Error::io(&path)(e)),
     };
-    if file.metadata().map_err(Error::io(&path))?.len() != entry.bytes {
-        return Ok(FileStatus::SizeDiffers);
-    }
-    if writer::sha256(&mut file).map_err(Error::io(&path))? != entry.sha256 {
-        return Ok(FileStatus::DigestDiffers);
-    }
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(Error::parquet(&path))?;
-    let rows = reader.metadata().file_metadata().num_rows();
+    let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(file) else {
+        return Ok(FileStatus::Unreadable);
+    };
+    let rows = builder.metadata().file_metadata().num_rows();
     if u64::try_from(rows).ok() != Some(entry.rows) {
         return Ok(FileStatus::RowCountDiffers);
     }
-    Ok(FileStatus::Intact)
+    Ok(match content_digest(builder, dataset) {
+        None => FileStatus::Unreadable,
+        Some(digest) if digest != entry.content_sha256 => FileStatus::ContentDiffers,
+        Some(_) => FileStatus::Intact,
+    })
+}
+
+/// Returns the content digest of the columns of `dataset`; `None` if a batch cannot be decoded
+/// or lacks one of the columns.
+fn content_digest(
+    builder: ParquetRecordBatchReaderBuilder<File>,
+    dataset: Dataset,
+) -> Option<String> {
+    let names = table::column_names(dataset);
+    let mut content = ContentHasher::default();
+    for batch in builder.build().ok()? {
+        let batch = batch.ok()?;
+        let columns = names
+            .iter()
+            .map(|name| batch.column_by_name(name).map(AsRef::as_ref))
+            .collect::<Option<Vec<&dyn Array>>>()?;
+        content.update(&columns).ok()?;
+    }
+    Some(content.finish())
 }
 
 /// How the stored checkpoint of an hour compares with the book replayed up to its block.
@@ -247,15 +273,16 @@ fn compare(checkpoint: &Checkpoint, book: &L4Book) -> CheckpointStatus {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, sync::Arc};
 
+    use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
+    use parquet::arrow::ArrowWriter;
     use rstest::{fixture, rstest};
     use tempfile::TempDir;
 
     use super::*;
     use crate::{
         layout::HOUR_MS,
-        manifest::SourceRequest,
         models::{self, DiffType, L4Checkpoint, L4Diff, L4Order},
         writer::TableWriter,
     };
@@ -515,54 +542,83 @@ mod tests {
 
     fn stored_entry(dir: &TempDir) -> Entry {
         let partition = Partition::containing(Dataset::L4Diffs, HOUR_15_MS).unwrap();
-        let data_path = partition.data_path(&instrument());
-        let mut writer = TableWriter::create(&dir.path().join(&data_path)).unwrap();
-        writer.write(&[new(11, 2, 2.0)]).unwrap();
-        let request = SourceRequest {
-            route: "/v1/hyperliquid/orderbook/{symbol}/l4/diffs".to_owned(),
-            symbol: "BTC".to_owned(),
-            start_ms: HOUR_15_MS,
-            end_ms: HOUR_15_MS + HOUR_MS - 1,
-            channel: None,
-            limit: Some(10_000),
-            api_version: "2026-10-01".to_owned(),
-        };
-        Entry::new(data_path, writer.finish().unwrap(), request, 1, 1)
+        let path = dir.path().join(partition.data_path(&instrument()));
+        let mut writer = TableWriter::create(&path).unwrap();
+        writer.write(&[new(11, 2, 2.0), new(12, 3, 3.0)]).unwrap();
+        Entry::new(partition, &instrument(), writer.finish().unwrap())
+    }
+
+    fn rewrite(dir: &TempDir, entry: &Entry, diffs: &[L4Diff]) {
+        let mut writer = TableWriter::create(&dir.path().join(&entry.path)).unwrap();
+        writer.write(diffs).unwrap();
+        writer.finish().unwrap();
     }
 
     #[rstest]
     fn test_untouched_file_is_intact(dir: TempDir) {
         let entry = stored_entry(&dir);
 
-        assert_eq!(check_file(dir.path(), &entry).unwrap(), FileStatus::Intact);
+        let status = check_file(dir.path(), Dataset::L4Diffs, &entry).unwrap();
+
+        assert_eq!(status, FileStatus::Intact);
+    }
+
+    #[rstest]
+    fn test_extra_column_and_other_encoding_keep_a_file_intact(dir: TempDir) {
+        let entry = stored_entry(&dir);
+        let path = dir.path().join(&entry.path);
+        let file = File::open(&path).unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let seq: ArrayRef = Arc::new(UInt64Array::from(vec![7, 8]));
+        let schema = batch.schema();
+        let mut columns = vec![("seq", seq)];
+        columns.extend(
+            schema
+                .fields()
+                .iter()
+                .zip(batch.columns())
+                .map(|(field, column)| (field.name().as_str(), Arc::clone(column))),
+        );
+        let widened = RecordBatch::try_from_iter(columns).unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), widened.schema(), None).unwrap();
+        writer.write(&widened).unwrap();
+        writer.close().unwrap();
+
+        let status = check_file(dir.path(), Dataset::L4Diffs, &entry).unwrap();
+
+        assert_eq!(status, FileStatus::Intact);
     }
 
     #[rstest]
     fn test_damaged_files_are_told_apart(dir: TempDir) {
         let entry = stored_entry(&dir);
-        let path = dir.path().join(&entry.path);
-        let original = fs::read(&path).unwrap();
-        let miscounted = Entry {
-            rows: 2,
-            ..entry.clone()
-        };
+        let check = || check_file(dir.path(), Dataset::L4Diffs, &entry).unwrap();
 
-        let row_count = check_file(dir.path(), &miscounted).unwrap();
-        let mut flipped = original.clone();
-        flipped[10] ^= 0xff;
-        fs::write(&path, &flipped).unwrap();
-        let digest = check_file(dir.path(), &entry).unwrap();
-        fs::write(&path, &original[..original.len() - 1]).unwrap();
-        let size = check_file(dir.path(), &entry).unwrap();
+        rewrite(&dir, &entry, &[new(11, 2, 2.0)]);
+        let row_count = check();
+        rewrite(&dir, &entry, &[new(11, 2, 2.0), new(12, 3, 3.5)]);
+        let changed = check();
+        rewrite(&dir, &entry, &[new(12, 3, 3.0), new(11, 2, 2.0)]);
+        let reordered = check();
+        let path = dir.path().join(&entry.path);
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        let truncated = check();
         fs::remove_file(&path).unwrap();
-        let missing = check_file(dir.path(), &entry).unwrap();
+        let missing = check();
 
         assert_eq!(
-            [row_count, digest, size, missing],
+            [row_count, changed, reordered, truncated, missing],
             [
                 FileStatus::RowCountDiffers,
-                FileStatus::DigestDiffers,
-                FileStatus::SizeDiffers,
+                FileStatus::ContentDiffers,
+                FileStatus::ContentDiffers,
+                FileStatus::Unreadable,
                 FileStatus::Missing,
             ]
         );

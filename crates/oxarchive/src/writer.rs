@@ -3,13 +3,12 @@
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read, Write},
     marker::PhantomData,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::SchemaRef;
 use parquet::{
     arrow::ArrowWriter,
@@ -18,9 +17,9 @@ use parquet::{
     file::properties::WriterProperties,
     schema::types::ColumnPath,
 };
-use sha2::{Digest, Sha256};
 
 use crate::{
+    content::ContentHasher,
     error::Error,
     table::{self, Column, Table},
 };
@@ -28,16 +27,11 @@ use crate::{
 /// Zstandard level of every data file.
 pub const ZSTD_LEVEL: i32 = 9;
 
-/// Bytes of a file read at a time while it is hashed.
-const HASH_BUFFER_BYTES: usize = 1 << 20;
-
-/// Size, digest and coverage of a finished data file.
+/// Content digest and coverage of a finished data file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSummary {
-    /// SHA-256 of the file as lowercase hexadecimal.
-    pub sha256: String,
-    /// File size in bytes.
-    pub bytes: u64,
+    /// SHA-256 of the rows as [`crate::content`] encodes them, as lowercase hexadecimal.
+    pub content_sha256: String,
     /// Number of Parquet rows.
     pub rows: u64,
     /// Earliest and latest record time in Unix milliseconds; `None` for an empty file.
@@ -52,7 +46,8 @@ pub struct FileSummary {
 /// `path` is always complete. A writer dropped before `finish` leaves only the temporary file.
 #[derive(Debug)]
 pub struct TableWriter<R> {
-    writer: ArrowWriter<HashingWriter>,
+    writer: ArrowWriter<File>,
+    content: ContentHasher,
     schema: SchemaRef,
     path: PathBuf,
     tmp_path: PathBuf,
@@ -77,12 +72,11 @@ impl<R: Table> TableWriter<R> {
         let layout = R::columns(&[]);
         let schema = Arc::new(table::schema(&layout));
         let writer = properties(&layout)
-            .and_then(|properties| {
-                ArrowWriter::try_new(HashingWriter::new(file), schema.clone(), Some(properties))
-            })
+            .and_then(|properties| ArrowWriter::try_new(file, schema.clone(), Some(properties)))
             .map_err(Error::parquet(path))?;
         Ok(Self {
             writer,
+            content: ContentHasher::default(),
             schema,
             path: path.to_owned(),
             tmp_path,
@@ -99,10 +93,14 @@ impl<R: Table> TableWriter<R> {
     ///
     /// Returns an error if the records cannot be encoded or written.
     pub fn write(&mut self, records: &[R]) -> Result<(), Error> {
-        let columns = R::columns(records)
+        let columns: Vec<_> = R::columns(records)
             .into_iter()
             .map(|column| column.values)
             .collect();
+        let arrays: Vec<&dyn Array> = columns.iter().map(AsRef::as_ref).collect();
+        self.content
+            .update(&arrays)
+            .map_err(Error::parquet(&self.path))?;
         let batch = RecordBatch::try_new(self.schema.clone(), columns)
             .map_err(ParquetError::from)
             .map_err(Error::parquet(&self.path))?;
@@ -126,16 +124,15 @@ impl<R: Table> TableWriter<R> {
     ///
     /// Returns an error if the file cannot be completed, synced or moved.
     pub fn finish(self) -> Result<FileSummary, Error> {
-        let output = self
+        let file = self
             .writer
             .into_inner()
             .map_err(Error::parquet(&self.path))?;
-        output.file.sync_all().map_err(Error::io(&self.tmp_path))?;
-        drop(output.file);
+        file.sync_all().map_err(Error::io(&self.tmp_path))?;
+        drop(file);
         fs::rename(&self.tmp_path, &self.path).map_err(Error::io(&self.path))?;
         Ok(FileSummary {
-            sha256: hex(&output.hasher.finalize()),
-            bytes: output.bytes,
+            content_sha256: self.content.finish(),
             rows: self.rows,
             ts_ms_range: self.ts_ms_range,
             block_range: self.block_range,
@@ -166,52 +163,6 @@ fn widen<T: Copy + Ord>(range: &mut Option<(T, T)>, value: T) {
         Some((low, high)) => (low.min(value), high.max(value)),
         None => (value, value),
     });
-}
-
-pub(crate) fn sha256(file: &mut File) -> io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; HASH_BUFFER_BYTES];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(hex(&hasher.finalize()));
-        }
-        hasher.update(&buffer[..read]);
-    }
-}
-
-fn hex(digest: &[u8]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[derive(Debug)]
-struct HashingWriter {
-    file: File,
-    hasher: Sha256,
-    bytes: u64,
-}
-
-impl HashingWriter {
-    fn new(file: File) -> Self {
-        Self {
-            file,
-            hasher: Sha256::new(),
-            bytes: 0,
-        }
-    }
-}
-
-impl Write for HashingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let written = self.file.write(buf)?;
-        self.hasher.update(&buf[..written]);
-        self.bytes += written as u64;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
 }
 
 #[cfg(test)]
@@ -289,18 +240,21 @@ mod tests {
     }
 
     #[rstest]
-    fn test_summary_matches_the_file_on_disk(dir: TempDir) {
+    fn test_summary_matches_the_rows_on_disk(dir: TempDir) {
         let path = dir.path().join("15.parquet");
         let diffs = diffs();
 
         let mut writer = TableWriter::create(&path).unwrap();
-        writer.write(&diffs).unwrap();
+        writer.write(&diffs[..1]).unwrap();
+        writer.write(&diffs[1..]).unwrap();
         let summary = writer.finish().unwrap();
 
-        let content = fs::read(&path).unwrap();
-        assert_eq!(summary.sha256, hex(&Sha256::digest(&content)));
-        assert_eq!(summary.sha256.len(), 64);
-        assert_eq!(summary.bytes, content.len() as u64);
+        let (batch, _) = read(&path);
+        let mut content = ContentHasher::default();
+        let columns: Vec<&dyn Array> = batch.columns().iter().map(AsRef::as_ref).collect();
+        content.update(&columns).unwrap();
+        assert_eq!(summary.content_sha256, content.finish());
+        assert_eq!(summary.content_sha256.len(), 64);
         assert_eq!(
             summary.ts_ms_range,
             Some((1_794_283_202_456, 1_794_322_800_020))
@@ -331,7 +285,7 @@ mod tests {
         writer.write(&diffs()).unwrap();
         let summary = writer.finish().unwrap();
 
-        assert_eq!(fs::metadata(&path).unwrap().len(), summary.bytes);
+        assert_eq!(summary.rows, 4);
         assert_eq!(read(&path).0.num_rows(), 4);
     }
 

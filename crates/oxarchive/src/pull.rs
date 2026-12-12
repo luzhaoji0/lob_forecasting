@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, btree_map::Entry as Slot},
-    fs,
+    fs::{self, File},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -12,13 +12,15 @@ use std::{
     thread,
 };
 
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
 use crate::{
-    client::{API_VERSION, Client, PageQuery, RetryPolicy, TimeWindow, Transport},
+    client::{Client, PageQuery, RetryPolicy, TimeWindow, Transport},
     error::Error,
     layout::{Dataset, Instrument, Partition},
-    manifest::{Entry, Manifest, SourceRequest},
+    manifest::{Entry, Manifest},
     models::{FundingRate, L4Checkpoint, L4Diff, OpenInterest, PagedRow, Trade},
-    replay::{Delivery, L4_DIFFS_CHANNEL, Replayer, WEBSOCKET_PATH},
+    replay::{Delivery, Replayer, WEBSOCKET_PATH},
     table::Table,
     writer::{TableWriter, tmp_path},
 };
@@ -27,7 +29,17 @@ use crate::{
 // few seconds is a small share, short enough to share a pull evenly between connections
 const REPLAY_HOURS: usize = 6;
 
-type Stored = (Partition, Result<Entry, Error>);
+type Stored = (Partition, Result<(Entry, Transfer), Error>);
+
+/// What fetching one stored partition took; reported, not recorded in the manifest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Transfer {
+    /// Pages fetched, or replay messages received while the file was written.
+    pub pages: u32,
+    /// Credits billed for the pages; for a replay, the documented upper bound of one credit per
+    /// message.
+    pub credits: u64,
+}
 
 /// WebSocket replays that download the L4 diffs of a pull in place of the REST route.
 #[derive(Clone, Copy, Debug)]
@@ -178,8 +190,8 @@ impl Plan {
         }
         let data_path = partition.data_path(&self.instrument);
         let recorded = self.manifests[&manifest_path].get(&data_path);
-        let on_disk = fs::metadata(store.data_root.join(&data_path)).map(|file| file.len());
-        if recorded.is_some_and(|entry| on_disk.is_ok_and(|bytes| bytes == entry.bytes)) {
+        let on_disk = stored_rows(&store.data_root.join(&data_path));
+        if recorded.is_some_and(|entry| on_disk == Some(entry.rows)) {
             self.stored.push(partition);
         } else {
             self.pending.push(partition);
@@ -210,7 +222,7 @@ pub fn run<T: Transport>(
     plan: Plan,
     budget: &Budget,
     workers: usize,
-    on_stored: &mut dyn FnMut(&Entry),
+    on_stored: &mut dyn FnMut(&Entry, Transfer),
 ) -> Result<(), Error> {
     let Plan {
         instrument,
@@ -265,12 +277,13 @@ pub fn run<T: Transport>(
         drop(sender);
 
         for (partition, result) in receiver {
-            let recorded = result.and_then(|entry| {
+            let recorded = result.and_then(|(entry, transfer)| {
                 let manifest_path = partition.manifest_path(&instrument);
                 record(&mut manifests, &store.manifest_root, manifest_path, entry)
+                    .map(|entry| (entry, transfer))
             });
             match recorded {
-                Ok(entry) => on_stored(&entry),
+                Ok((entry, transfer)) => on_stored(&entry, transfer),
                 Err(e) => {
                     failed.store(true, Ordering::Relaxed);
                     first_error.get_or_insert(e);
@@ -301,7 +314,6 @@ fn consecutive_runs(hours: &[Partition]) -> Vec<Vec<Partition>> {
 }
 
 struct HourFile {
-    data_path: String,
     file_path: PathBuf,
     writer: TableWriter<L4Diff>,
     messages: u32,
@@ -316,7 +328,6 @@ struct ReplayJob<'a> {
     /// Index in `hours` of the hour being written.
     next: usize,
     file: Option<HourFile>,
-    request: SourceRequest,
 }
 
 impl<'a> ReplayJob<'a> {
@@ -333,15 +344,6 @@ impl<'a> ReplayJob<'a> {
             budget,
             next: 0,
             file: None,
-            request: SourceRequest {
-                route: WEBSOCKET_PATH.to_owned(),
-                channel: Some(L4_DIFFS_CHANNEL.to_owned()),
-                symbol: instrument.symbol().to_owned(),
-                start_ms: 0,
-                end_ms: 0,
-                limit: None,
-                api_version: API_VERSION.to_owned(),
-            },
         }
     }
 
@@ -356,8 +358,6 @@ impl<'a> ReplayJob<'a> {
                 start_ms: first.start_ms(),
                 end_ms: self.hours[self.hours.len() - 1].end_ms() - 1,
             };
-            self.request.start_ms = window.start_ms;
-            self.request.end_ms = window.end_ms;
             let symbol = self.instrument.symbol();
             let result = replays
                 .replayer
@@ -425,11 +425,11 @@ impl<'a> ReplayJob<'a> {
     }
 
     fn open(&self) -> Result<HourFile, Error> {
-        let data_path = self.hours[self.next].data_path(self.instrument);
-        let file_path = self.data_root.join(&data_path);
+        let file_path = self
+            .data_root
+            .join(self.hours[self.next].data_path(self.instrument));
         Ok(HourFile {
             writer: TableWriter::create(&file_path)?,
-            data_path,
             file_path,
             messages: 0,
         })
@@ -440,14 +440,13 @@ impl<'a> ReplayJob<'a> {
             Some(file) => file,
             None => self.open()?,
         };
-        let entry = Entry::new(
-            file.data_path,
-            file.writer.finish()?,
-            self.request.clone(),
-            file.messages,
-            u64::from(file.messages),
-        );
-        sender.send((self.hours[self.next], Ok(entry))).ok();
+        let hour = self.hours[self.next];
+        let entry = Entry::new(hour, self.instrument, file.writer.finish()?);
+        let transfer = Transfer {
+            pages: file.messages,
+            credits: u64::from(file.messages),
+        };
+        sender.send((hour, Ok((entry, transfer)))).ok();
         self.next += 1;
         Ok(())
     }
@@ -477,7 +476,7 @@ fn fetch<T: Transport>(
     instrument: &Instrument,
     partition: Partition,
     budget: &Budget,
-) -> Result<Entry, Error> {
+) -> Result<(Entry, Transfer), Error> {
     let job = Job {
         data_root,
         instrument,
@@ -514,10 +513,11 @@ impl Job<'_> {
         &self,
         client: &Client<T>,
         paging: Paging,
-    ) -> Result<Entry, Error> {
-        let data_path = self.partition.data_path(self.instrument);
-        let file_path = self.data_root.join(&data_path);
-        let result = self.stream::<R, T>(client, paging, data_path, &file_path);
+    ) -> Result<(Entry, Transfer), Error> {
+        let file_path = self
+            .data_root
+            .join(self.partition.data_path(self.instrument));
+        let result = self.stream::<R, T>(client, paging, &file_path);
         if result.is_err() {
             // The temporary file is only a leftover; failing to remove it must not hide `result`
             fs::remove_file(tmp_path(&file_path)).ok();
@@ -529,9 +529,8 @@ impl Job<'_> {
         &self,
         client: &Client<T>,
         paging: Paging,
-        data_path: String,
         file_path: &Path,
-    ) -> Result<Entry, Error> {
+    ) -> Result<(Entry, Transfer), Error> {
         let window = self.partition.window();
         let limit = match paging {
             Paging::All => R::MAX_LIMIT,
@@ -586,23 +585,16 @@ impl Job<'_> {
             }
         }
 
-        let request = SourceRequest {
-            route: R::ROUTE.to_owned(),
-            symbol: symbol.to_owned(),
-            channel: None,
-            start_ms: window.start_ms,
-            end_ms: window.end_ms,
-            limit: Some(limit),
-            api_version: API_VERSION.to_owned(),
-        };
-        Ok(Entry::new(
-            data_path,
-            writer.finish()?,
-            request,
-            pages,
-            credits,
-        ))
+        let entry = Entry::new(self.partition, self.instrument, writer.finish()?);
+        Ok((entry, Transfer { pages, credits }))
     }
+}
+
+/// Returns the number of rows in the footer of the Parquet file at `path`; `None` when there is
+/// no readable Parquet file.
+fn stored_rows(path: &Path) -> Option<u64> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path).ok()?).ok()?;
+    u64::try_from(builder.metadata().file_metadata().num_rows()).ok()
 }
 
 #[cfg(test)]
@@ -612,6 +604,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::manifest::Source;
     use crate::{
         client::testing::{FakeTransport, client},
         layout::{DAY_MS, HOUR_MS},
@@ -687,7 +680,12 @@ mod tests {
         }
     }
 
-    fn pull(transport: &FakeTransport, store: &Store, plan: Plan, cap: u64) -> Vec<Entry> {
+    fn pull(
+        transport: &FakeTransport,
+        store: &Store,
+        plan: Plan,
+        cap: u64,
+    ) -> Vec<(Entry, Transfer)> {
         try_pull(transport, store, plan, &Budget::new(cap), 1).unwrap()
     }
 
@@ -697,10 +695,10 @@ mod tests {
         plan: Plan,
         budget: &Budget,
         workers: usize,
-    ) -> Result<Vec<Entry>, Error> {
+    ) -> Result<Vec<(Entry, Transfer)>, Error> {
         let replayer = replayer(FakeConnector::default());
         let mut stored = Vec::new();
-        let mut on_stored = |entry: &Entry| stored.push(entry.clone());
+        let mut on_stored = |entry: &Entry, transfer| stored.push((entry.clone(), transfer));
         run(
             &client(transport),
             &no_replays(&replayer),
@@ -792,32 +790,33 @@ mod tests {
             "/v1/hyperliquid/trades/BTC?start=1794268800000&end=1794355199999&limit=50000"
         ));
         assert!(urls[1].ends_with("&limit=50000&cursor=cursor%202"));
-        let entry = &stored[0];
+        let (entry, transfer) = &stored[0];
         assert_eq!(stored.len(), 1);
         assert_eq!(entry.path, TRADES_10);
-        assert_eq!((entry.rows, entry.pages, entry.credits), (2, 2, 2));
+        assert_eq!(entry.rows, 2);
+        assert_eq!(
+            *transfer,
+            Transfer {
+                pages: 2,
+                credits: 2
+            }
+        );
         assert_eq!(
             entry.ts_ms_range,
             Some((DAY_10_MS + 20, DAY_10_MS + DAY_MS - 1))
         );
         assert_eq!(entry.block_range, None);
         assert_eq!(
-            entry.request,
-            SourceRequest {
-                route: "/v1/hyperliquid/trades/{symbol}".to_owned(),
+            entry.source,
+            Source {
+                dataset: "trades".to_owned(),
                 symbol: "BTC".to_owned(),
                 start_ms: DAY_10_MS,
                 end_ms: DAY_10_MS + DAY_MS - 1,
-                channel: None,
-                limit: Some(50_000),
                 api_version: "2026-10-01".to_owned(),
             }
         );
         assert_eq!(files(&store.data_root), [TRADES_10]);
-        assert_eq!(
-            fs::metadata(store.data_root.join(TRADES_10)).unwrap().len(),
-            entry.bytes
-        );
     }
 
     #[rstest]
@@ -830,8 +829,9 @@ mod tests {
 
         assert_eq!(files(&store.manifest_root), [TRADES_MANIFEST]);
         let manifest = Manifest::load(&store.manifest_root.join(TRADES_MANIFEST)).unwrap();
-        assert_eq!(manifest.entries().collect::<Vec<_>>(), [&stored[0]]);
-        assert_eq!((stored[0].rows, stored[0].ts_ms_range), (0, None));
+        let entry = &stored[0].0;
+        assert_eq!(manifest.entries().collect::<Vec<_>>(), [entry]);
+        assert_eq!((entry.rows, entry.ts_ms_range), (0, None));
     }
 
     #[rstest]
@@ -866,7 +866,8 @@ mod tests {
 
         let stored = pull(&transport, &store, plan, 100);
 
-        assert_eq!(fs::metadata(&orphan).unwrap().len(), stored[0].bytes);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored_rows(&orphan), Some(0));
     }
 
     #[rstest]
@@ -887,9 +888,8 @@ mod tests {
         assert!(urls[0].ends_with(
             "/v1/hyperliquid/orderbook/BTC/l4/history?start=1794322800000&end=1794326399999&limit=1"
         ));
-        let entry = &stored[0];
-        assert_eq!((entry.rows, entry.pages, entry.credits), (4, 1, 1));
-        assert_eq!(entry.request.limit, Some(1));
+        let (entry, transfer) = &stored[0];
+        assert_eq!((entry.rows, transfer.pages, transfer.credits), (4, 1, 1));
         assert_eq!(entry.block_range, Some((1_216_268_997, 1_216_268_997)));
     }
 
@@ -1036,8 +1036,9 @@ mod tests {
         );
         let budget = Budget::new(1_000);
 
-        let mut stored = try_pull(&transport, &store, plan, &budget, 3).unwrap();
+        let stored = try_pull(&transport, &store, plan, &budget, 3).unwrap();
 
+        let mut stored: Vec<Entry> = stored.into_iter().map(|(entry, _)| entry).collect();
         stored.sort_by(|a, b| a.path.cmp(&b.path));
         let days: Vec<&str> = stored
             .iter()
@@ -1066,7 +1067,7 @@ mod tests {
         store: &Store,
         plan: Plan,
         budget: &Budget,
-    ) -> Result<Vec<Entry>, Error> {
+    ) -> Result<Vec<(Entry, Transfer)>, Error> {
         let replayer = replayer(connector);
         let replays = Replays {
             replayer: &replayer,
@@ -1079,7 +1080,7 @@ mod tests {
         };
         let transport = FakeTransport::default();
         let mut stored = Vec::new();
-        let mut on_stored = |entry: &Entry| stored.push(entry.clone());
+        let mut on_stored = |entry: &Entry, transfer| stored.push((entry.clone(), transfer));
         run(
             &client(&transport),
             &replays,
@@ -1114,7 +1115,7 @@ mod tests {
 
         let summary: Vec<_> = stored
             .iter()
-            .map(|entry| (entry.rows, entry.block_range, entry.pages))
+            .map(|(entry, transfer)| (entry.rows, entry.block_range, transfer.pages))
             .collect();
         assert_eq!(
             summary,
@@ -1125,16 +1126,14 @@ mod tests {
             ]
         );
         assert_eq!(budget.spent(), 3);
-        assert_eq!(stored[0].path, DIFFS_15);
+        assert_eq!(stored[0].0.path, DIFFS_15);
         assert_eq!(
-            stored[0].request,
-            SourceRequest {
-                route: "/ws".to_owned(),
-                channel: Some("l4_diffs".to_owned()),
+            stored[0].0.source,
+            Source {
+                dataset: "l4_book/diffs".to_owned(),
                 symbol: "BTC".to_owned(),
                 start_ms: HOUR_15_MS,
-                end_ms: HOUR_15_MS + 3 * HOUR_MS - 1,
-                limit: None,
+                end_ms: HOUR_15_MS + HOUR_MS - 1,
                 api_version: "2026-10-01".to_owned(),
             }
         );
@@ -1164,7 +1163,7 @@ mod tests {
 
         let stored = replay_pull(connector, &store, plan, &Budget::new(100)).unwrap();
 
-        let rows: Vec<u64> = stored.iter().map(|entry| entry.rows).collect();
+        let rows: Vec<u64> = stored.iter().map(|(entry, _)| entry.rows).collect();
         assert_eq!(rows, [1, 1]);
         let starts: Vec<i64> = sent
             .lock()
@@ -1177,7 +1176,7 @@ mod tests {
             })
             .collect();
         assert_eq!(starts, [HOUR_15_MS, HOUR_15_MS + HOUR_MS]);
-        assert_eq!(stored[1].request.start_ms, HOUR_15_MS + HOUR_MS);
+        assert_eq!(stored[1].0.source.start_ms, HOUR_15_MS + HOUR_MS);
         assert_eq!(files(&store.data_root).len(), 2);
     }
 

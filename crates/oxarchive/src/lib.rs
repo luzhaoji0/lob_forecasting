@@ -4,6 +4,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod client;
+pub mod content;
 pub mod credential;
 pub mod error;
 pub mod layout;
@@ -21,8 +22,8 @@ pub use crate::{
     credential::Credential,
     error::Error,
     layout::{Dataset, Instrument, Partition},
-    manifest::{Entry, Manifest, SourceRequest},
-    pull::{Budget, Plan, Replays, Store},
+    manifest::{Entry, Manifest, Source},
+    pull::{Budget, Plan, Replays, Store, Transfer},
     replay::Replayer,
     table::Table,
     writer::{FileSummary, TableWriter},

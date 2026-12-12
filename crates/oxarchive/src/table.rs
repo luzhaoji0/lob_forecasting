@@ -11,7 +11,10 @@ use arrow_array::{
 };
 use arrow_schema::{Field, Schema};
 
-use crate::models::{FundingRate, L4Checkpoint, L4Diff, L4Order, OpenInterest, Trade};
+use crate::{
+    layout::Dataset,
+    models::{FundingRate, L4Checkpoint, L4Diff, L4Order, OpenInterest, Trade},
+};
 
 /// A record type stored as a Parquet table.
 pub trait Table: Sized {
@@ -97,6 +100,19 @@ impl Column {
     ) -> Self {
         Self::optional(name, StringArray::from_iter(rows.iter().map(get)))
     }
+}
+
+/// Returns the names of the stored columns of `dataset`, in file order.
+#[must_use]
+pub fn column_names(dataset: Dataset) -> Vec<&'static str> {
+    let columns = match dataset {
+        Dataset::L4Diffs => L4Diff::columns(&[]),
+        Dataset::L4Checkpoints => L4Checkpoint::columns(&[]),
+        Dataset::Trades => Trade::columns(&[]),
+        Dataset::Funding => FundingRate::columns(&[]),
+        Dataset::OpenInterest => OpenInterest::columns(&[]),
+    };
+    columns.iter().map(|column| column.name).collect()
 }
 
 pub(crate) fn schema(columns: &[Column]) -> Schema {
